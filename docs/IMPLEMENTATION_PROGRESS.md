@@ -1,6 +1,6 @@
 # Road Copilot — Implementation Progress
 
-Last updated: 19 December 2026
+Last updated: 26 December 2026
 
 This is the living record of what was actually implemented, verified and what remains. It is
 deliberately conservative: a feature is only marked complete when real code exists and was compiled;
@@ -12,7 +12,7 @@ deliberately conservative: a feature is only marked complete when real code exis
 |---|---|
 | Repository inspection | Empty directory before start (no existing code). Clean multi-module project created. |
 | Toolchain | JDK 21 (`/home/hdlrocha/.jdks/jdk-21.0.13.1+2`), Android SDK Platform 35, build-tools 35.0.0, Gradle 8.10.2 wrapper, AGP 8.8.1, Kotlin 2.1.0. |
-| `gradle test` (all JVM + Android local unit tests) | **BUILD SUCCESSFUL — 318 unique tests, 0 failures, 0 skipped** (45 test classes; measured from XML reports, including the navigation/copilot overhaul suites). |
+| `gradle test` (all JVM + Android local unit tests) | **BUILD SUCCESSFUL — 353 unique tests, 0 failures, 0 skipped** (50 test classes; measured from XML reports, including the rally co-driver suites). |
 | `gradle :app:assembleDebug` | **BUILD SUCCESSFUL** — `app/build/outputs/apk/debug/app-debug.apk` (70 MB). |
 | `gradle :app:assembleRelease` | **BUILD SUCCESSFUL** — `app/build/outputs/apk/release/app-release.apk` (62 MB, signed with `release/roadcopilot-release.jks`, minification disabled). |
 | APK manifest check (`aapt dump xmltree`) | `LocalActivity`, `NavigationService` (foregroundServiceType=location), `RoadCopilotCarAppService` with `androidx.car.app.CarAppService` + category `androidx.car.app.category.NAVIGATION`, application metadata `androidx.car.app.minCarApiLevel=1`, permissions `NAVIGATION_TEMPLATES`, `ACCESS_SURFACE`, location, foreground service, Bluetooth verified. |
@@ -24,7 +24,7 @@ deliberately conservative: a feature is only marked complete when real code exis
 | Portugal / European national offline packs | **Implemented and verified on Android 15 (API 35) emulator**: `tools/build_national_pack.py` generalized for all 53 Geofabrik Europe entries (countries + Azores/Alps/DACH/Britain–Ireland), generic Natural Earth selection by actual feature geometry, `includesTracks` rally packs and catalog-driven URLs. Portugal v1.0.4 stats retained (219,399 classified road ways, 2,339,673 nodes, 4,082,395 directed edges, 16,898 restrictions, 103.1 MiB graph, ~54 MB zip). Emulator: catalog search/filter, Andorra rally pack download from local HTTP server (`rally-andorra.zip`), coexistence with Portugal, local basemap rendering with track/paved classes, stale-GPS focus and offline route planning/active navigation with Rally mode. |
 | European maps / Rally mode | **Implemented and unit-tested**: 53-entry `EuropePackCatalog` with accent-insensitive search, standard/rally URLs and configurable base URL; multi-map `NationalPackManager` and routing/basemap pack selection; Rally mode weighting in both offline routers (unpaved/track ×1 vs paved motorway/trunk ×8, primary/secondary ×5, tertiary ×3.5, local ×2.5), snapshot persistence, UI badge/caution and Settings switch. Differential dirt-vs-paved route selection verified by unit tests in `OfflineRouterTest` and `CompactNationalGraphTest`; emulator UI download + rally route planning verified. |
 | Automatic current-region download | **Implemented and emulator verified**: opt-in `autoDownloadCurrentRegion` setting (and 1–15 km radius), `CurrentRegionAutoDownloader` monitors settings/connectivity/location while the app process is alive, checks validated Internet and location permission, skips existing covering regions, delegates to `OfflineRegionManager.createRegion`/WorkManager; status shown in UI. Unit tests cover policy/request coverage; emulator showed waiting status with Wi-Fi/data off and automatic creation of `Região automática 38.722, -9.139` after Wi-Fi became validated. |
-| GitHub Releases / APKs | Published by `.github/workflows/android-release.yml` on tag push: v1.0.0 initial release; v1.0.1 configurable AI/hero release; v1.0.2 emulator-found crash and persistence fixes; v1.0.3 Android Auto fixes; v1.0.4 Portugal national pack; v1.1.0 European map selection and Rally mode; v1.1.1 automatic current-region download; v1.1.2 Navigation screen crash hardening; v1.1.3 real-time TTS pacing; v1.1.4 offline recalculation on off-route deviation; v1.1.5 map-first navigation UI with full-route tab; v1.1.6 clean map screen, menu-based `Mapa`/`Rota completa` sections and customizable map overlays; v1.2.0 bicycle mode, GPX/route manager, vehicle garage/catalog, vehicle selection and vehicle-aware gear/route options; v1.3.0 full European language support; v1.3.1 release-only publishing; v1.3.2 current release with named APK assets (`RoadCopilot-vX.Y.Z.apk`, `RoadCopilot-latest.apk`, `portugal-national-pack.zip`, SHA256SUMS.txt) and all historical releases normalized; `.github/workflows/europe-maps.yml` builds additional standard/rally country packs to the `maps-europe` release on demand. |
+| GitHub Releases / APKs | Published by `.github/workflows/android-release.yml` on tag push: v1.0.0 initial release; v1.0.1 configurable AI/hero release; v1.0.2 emulator-found crash and persistence fixes; v1.0.3 Android Auto fixes; v1.0.4 Portugal national pack; v1.1.0 European map selection and Rally mode; v1.1.1 automatic current-region download; v1.1.2 Navigation screen crash hardening; v1.1.3 real-time TTS pacing; v1.1.4 offline recalculation on off-route deviation; v1.1.5 map-first navigation UI with full-route tab; v1.1.6 clean map screen, menu-based `Mapa`/`Rota completa` sections and customizable map overlays; v1.2.0 bicycle mode, GPX/route manager, vehicle garage/catalog, vehicle selection and vehicle-aware gear/route options; v1.3.0 full European language support; v1.3.1 release-only publishing; v1.3.2 current release with named APK assets (`RoadCopilot-vX.Y.Z.apk`, `RoadCopilot-latest.apk`, `portugal-national-pack.zip`, SHA256SUMS.txt) and all historical releases normalized; `.github/workflows/europe-maps.yml` builds additional standard/rally country packs to the `maps-europe` release on demand; v1.4.2 adds the Rally Co-Driver navigation mode. |
 
 ## Phases
 
@@ -760,6 +760,30 @@ Room v4 migration, live weather calls, long-trip performance, hardware.
   TTS/audio focus, GPS multipath, Bluetooth OBD and physical Android Auto head-unit/audio-device
   switching remain hardware/manual verification items. Full multi-road map-database matching is
   intentionally not implemented; active-route matching is supplemented by corridor-road alternatives.
+
+### Phase 41 — Rally Co-Driver mode — v1.4.2
+- Added an independent `CoDriverMode` (`STANDARD`, `RALLY_CO_DRIVER`) selectable in `Rota completa`
+  and persisted in `AppSettings`, `Route`, `RouteEntity` (Room migration 6→7), route snapshots and the
+  navigation session; preserved across planning, saved/GPX routes, recalculation and stop/restore.
+- Added a pure Kotlin rally layer (`driving-copilot/.../copilot/rally/`): deterministic geometry-based
+  `RallyGrading` (1–6 and 1–9 scales, plus/minus boundaries), `RallyPaceNoteGenerator` consuming the
+  existing `RouteAnalysis` (curves, explicit OSM hazards/road segments, elevation analysis without
+  duplication), localized PT/EN `RallyVocabulary`, `RallyVoiceProfile` and `RallySafety` disclosures.
+  Unsupported features are never constructed; inferred geometry hazards cannot fabricate map features;
+  positive corner cutting is suppressed on public roads.
+- Integrated `AnnouncementCategory.RALLY` / `PACE_NOTE` into `CopilotEngine` (ordered, queue-ahead
+  continuous pacing while speech is active, dynamic speed/speech-duration lead, stale target dropping,
+  cancellation and cursor rewind on transient invalid states, generation/session/confidence checks),
+  `AnnouncementScheduler`, `SpeechRequestValidator`, `AnnouncementQueue` and playback gating. Standard
+  scheduling/output remains unchanged.
+- Extended TTS with optional pitch for the dedicated rally voice profile; added route-creation mode and
+  grading controls, settings controls and public-road safety notice.
+- Added generator/engine/scheduler/persistence tests covering isolated corners, hairpins, square
+  corners, consecutive/complex sequences, tightening/opening/late tightening, measured distances,
+  roundabouts/junctions/narrowing, explicit vs inferred features, missing data, safety wording,
+  continuous pacing, speech timing, recalculation, GPS jumps, stationarity, off-route/low-confidence
+  invalidation, Standard preservation, snapshot backward compatibility and route mode persistence.
+  Full suite: 353 unique tests in 50 classes, 0 failures. Version bumped to 1.4.2 (versionCode 26).
 
 ## Documentation status
 - `ROAD_COPILOT_SPECIFICATION.tex` (v1.0 + extended scope + advanced intelligence sections),

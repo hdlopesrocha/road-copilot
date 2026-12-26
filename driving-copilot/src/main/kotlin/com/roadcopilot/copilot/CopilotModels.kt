@@ -1,12 +1,14 @@
 package com.roadcopilot.copilot
 
+import com.roadcopilot.copilot.rally.RallyVoiceProfile
 import com.roadcopilot.curve.CurveCategory
 import com.roadcopilot.curve.CurveDirection
 import com.roadcopilot.hazard.HazardType
 import com.roadcopilot.navigation.ManeuverLifecycle
 import com.roadcopilot.navigation.NavigationState
+import com.roadcopilot.routing.CoDriverMode
 
-enum class AnnouncementCategory { NAVIGATION, CURVE, HAZARD, ELEVATION, VEHICLE_WARNING, FUEL_WARNING, DIAGNOSTIC, TRIP_INFO, GEAR_ADVICE }
+enum class AnnouncementCategory { NAVIGATION, CURVE, HAZARD, ELEVATION, RALLY, VEHICLE_WARNING, FUEL_WARNING, DIAGNOSTIC, TRIP_INFO, GEAR_ADVICE }
 
 /** Seven priority levels; lower rank speaks first. Informational telemetry never pre-empts road warnings. */
 enum class AnnouncementPriority(val rank: Int) {
@@ -21,10 +23,10 @@ enum class AnnouncementPriority(val rank: Int) {
 
 enum class AnnouncementStage {
     EARLY, INTERMEDIATE, IMMEDIATE, APPROACH, COMPLETION, SEQUENCE_SUMMARY, CATCH_UP,
-    HAZARD, HAZARD_REPEAT, MANEUVER_ADVANCE, MANEUVER_NOW, GEAR, INFO,
+    HAZARD, HAZARD_REPEAT, MANEUVER_ADVANCE, MANEUVER_NOW, GEAR, INFO, PACE_NOTE,
 }
 
-enum class SpeechTargetType { CURVE, HAZARD, MANEUVER, SEQUENCE, GEAR, INFO }
+enum class SpeechTargetType { CURVE, HAZARD, MANEUVER, SEQUENCE, GEAR, INFO, PACE_NOTE }
 
 /** One utterance produced by the scheduler. `mustBeSpoken` requests are never dropped from the queue. */
 data class SpeechRequest(
@@ -57,6 +59,8 @@ data class SpeechRequest(
     val targetSegmentIndex: Int? = null,
     /** True when the message depends on the active route and must be invalidated off-route. */
     val routeBound: Boolean = true,
+    /** Optional pitch multiplier for expressive/energetic delivery (null preserves engine default). */
+    val pitch: Float? = null,
 ) {
     val dedupeKey: String
         get() = "${if (sessionId.isNotEmpty()) "$sessionId:" else ""}$routeGeneration:$targetType:${targetId ?: "-"}:$stage"
@@ -66,6 +70,7 @@ data class SpeechRequest(
         val target = targetStartOffsetMeters ?: return false
         return when (category) {
             AnnouncementCategory.CURVE, AnnouncementCategory.NAVIGATION -> progressMeters > target + 25.0
+            AnnouncementCategory.RALLY -> progressMeters > target + RallyVoiceProfile.STALE_PAST_METERS
             AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION -> {
                 val end = targetEndOffsetMeters ?: target
                 // Point hazards are stale once behind; interval hazards remain valid inside their section.
@@ -140,6 +145,8 @@ class AnnouncementQueue {
             val target = req.targetStartOffsetMeters ?: return@filter false
             if (req.mustBeSpoken && req.category == AnnouncementCategory.CURVE) {
                 target < progressMeters - 25.0
+            } else if (req.category == AnnouncementCategory.RALLY) {
+                !req.mustBeSpoken && target < progressMeters - RallyVoiceProfile.STALE_PAST_METERS
             } else {
                 !req.mustBeSpoken && target < progressMeters - 20.0
             }
@@ -215,7 +222,7 @@ data class CopilotVehicleState(
  */
 fun SpeechRequest.isRouteGuidanceSpeech(): Boolean = when (category) {
     AnnouncementCategory.NAVIGATION, AnnouncementCategory.CURVE,
-    AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION -> true
+    AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION, AnnouncementCategory.RALLY -> true
     AnnouncementCategory.VEHICLE_WARNING -> priority == AnnouncementPriority.CRITICAL_VEHICLE_SAFETY
     else -> false
 }
@@ -262,6 +269,8 @@ data class CopilotSnapshot(
     val routeMatchConfidence: Double = 1.0,
     val nextManeuverLifecycle: ManeuverLifecycle? = null,
     val lastDecisionReason: String? = null,
+    val coDriverMode: CoDriverMode = CoDriverMode.STANDARD,
+    val nextPaceNoteText: String? = null,
 )
 
 data class AnnouncementRecord(

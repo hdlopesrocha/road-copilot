@@ -132,6 +132,13 @@ jobs:
           body: |
             Automated Android release of Road Copilot.
 
+            ## Novidades v1.4.2
+            - Novo modo **Rally Co-Driver** selecionável na criação de rota (Standard ou Rally Co-Driver), persistido com a rota, instantâneos offline e sessão de navegação; alterável em novas rotas e preservado no recálculo.
+            - Apelos de ritmo curtos e localizados (PT/EN) gerados deterministicamente a partir da geometria real da rota e de dados explícitos do mapa/elevação: direita/esquerda, graduação configurável 1–6 ou 1–9, mais/menos, ganchos, esquadrias, aperta/abre, longa/curta, distâncias medidas (50/100/150/200), into/and, cristas/depressões suportadas por elevação, estreitamentos, pontes, túneis, vaus, rotundas/cruzamentos, superfícies e perigos.
+            - Perfil de voz dedicado ao Rally Co-Driver (direto, focado e ritmado) com fila contínua, antecedência ajustada à velocidade/duração da fala e proteção contra apelos obsoletos após recálculo, desvio, baixa confiança ou saltos de GPS.
+            - Segurança em via pública: o modo nunca incentiva excesso de velocidade, corte de curvas ou manobras de risco; não inventa características não suportadas pelos dados e apresenta os apelos como estimativas, não como notas certificadas de reconhecimento.
+            - Migração de base de dados 6→7 e instantâneos retrocompatíveis; suíte ampliada para 353 testes únicos em 50 classes (0 falhas), incluindo preservação integral do modo Standard.
+
             ## Novidades v1.4.1
             - Reestruturação completa da navegação e do copiloto: estado de navegação autoritativo, versionado e único (`NavigationSnapshot`) partilhado por UI, HUD, Android Auto, copiloto e gravação de viagem.
             - GPS robusto: validação de coordenadas, timestamps antigos/duplicados/fora de ordem, precisão pobre, saltos e acelerações implícitas; estimativa de velocidade quando ausente, zero ou incorreta; supressão de jitter parado; filtro adaptativo de posição; rumo separado da direção da rota e confiança com recuperação progressiva.

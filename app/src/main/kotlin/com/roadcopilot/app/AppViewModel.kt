@@ -42,7 +42,9 @@ import com.roadcopilot.offlinemaps.RegionPlan
 import com.roadcopilot.profile.ProfileConfiguration
 import com.roadcopilot.profile.ProfileType
 import com.roadcopilot.profile.DrivingProfile
+import com.roadcopilot.routing.CoDriverMode
 import com.roadcopilot.routing.RoutingProfile
+import com.roadcopilot.profile.RallyGradingSystem
 import com.roadcopilot.profile.DrivingProfiles
 import com.roadcopilot.profile.BuiltInProfiles
 import com.roadcopilot.settings.AppSettings
@@ -437,6 +439,10 @@ class AppViewModel @Inject constructor(
             if (replanIfPlanned) nav.replanCurrentRoute()
         }
     }
+
+    fun setCoDriverMode(mode: CoDriverMode) = nav.setCoDriverMode(mode)
+
+    fun setRallyGradingSystem(system: RallyGradingSystem) = nav.setRallyGradingSystem(system)
 
     /**
      * Explicit diagnostic voice preview from the settings screen, never an automatic announcement.

@@ -206,6 +206,8 @@ data class RouteEntity(
     val isOfflineCapable: Boolean = false,
     val snapshotPath: String? = null,
     val createdAt: Long,
+    /** Co-driver guidance mode persisted with the saved route ("STANDARD" | "RALLY_CO_DRIVER"). */
+    val coDriverMode: String = "STANDARD",
 )
 
 @Entity(tableName = "road_segments", indices = [Index("routeId")])

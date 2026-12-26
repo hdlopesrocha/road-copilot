@@ -177,6 +177,7 @@ class AndroidTtsSpeaker(
         val voice = pickVoice(engine, request.language, request.voiceName)
         if (voice != null) runCatching { engine.voice = voice }
         runCatching { engine.setSpeechRate(request.speechRate.coerceIn(0.5f, 2.0f)) }
+        runCatching { engine.setPitch((request.pitch ?: 1.0f).coerceIn(0.5f, 2.0f)) }
         runCatching { engine.setAudioAttributes(audioFocusManager.audioAttributes()) }
         if (!audioFocusManager.requestFocus()) {
             // Focus may be delayed (e.g. during a phone call); do not speak over the call.

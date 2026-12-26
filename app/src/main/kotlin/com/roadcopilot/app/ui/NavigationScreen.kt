@@ -79,6 +79,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roadcopilot.app.AppViewModel
 import com.roadcopilot.app.navigation.NavigationUiState
+import com.roadcopilot.copilot.rally.RallySafety
+import com.roadcopilot.profile.RallyGradingSystem
+import com.roadcopilot.routing.CoDriverMode
 import com.roadcopilot.database.FavouriteDestinationEntity
 import com.roadcopilot.database.FavouriteDestinationMatcher
 import com.roadcopilot.design.SectionCard
@@ -1711,6 +1714,59 @@ private fun RouteOverviewContent(
             if (normalizedOptions.profile == RoutingProfile.BICYCLE) append(" · perfil bicicleta")
         }
         Text(activeLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+
+        Text("Modo de co-piloto", style = MaterialTheme.typography.titleMedium)
+        val selectedCoDriverMode = CoDriverMode.fromKey(settings.coDriverMode)
+        val selectedGradingSystem = RallyGradingSystem.fromKey(settings.rallyGradingSystem)
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FilterChip(
+                selected = selectedCoDriverMode == CoDriverMode.STANDARD,
+                enabled = !navUi.active,
+                onClick = { vm.setCoDriverMode(CoDriverMode.STANDARD) },
+                label = { Text("Standard") },
+            )
+            FilterChip(
+                selected = selectedCoDriverMode == CoDriverMode.RALLY_CO_DRIVER,
+                enabled = !navUi.active,
+                onClick = { vm.setCoDriverMode(CoDriverMode.RALLY_CO_DRIVER) },
+                label = { Text("Rally Co-Driver") },
+            )
+        }
+        if (selectedCoDriverMode == CoDriverMode.RALLY_CO_DRIVER) {
+            Text("Graduação das notas (consistente em toda a rota)", style = MaterialTheme.typography.bodyLarge)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = selectedGradingSystem == RallyGradingSystem.SIX,
+                    enabled = !navUi.active,
+                    onClick = { vm.setRallyGradingSystem(RallyGradingSystem.SIX) },
+                    label = { Text("1–6 (1 apertada · 6 rápida)") },
+                )
+                FilterChip(
+                    selected = selectedGradingSystem == RallyGradingSystem.NINE,
+                    enabled = !navUi.active,
+                    onClick = { vm.setRallyGradingSystem(RallyGradingSystem.NINE) },
+                    label = { Text("1–9 (1 apertada · 9 rápida)") },
+                )
+            }
+            Text(
+                RallySafety.DISCLOSURE_PT,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            Text(
+                "Modo Standard: mantém as orientações de navegação, curvas e perigos existentes.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (navUi.active) {
+            Text(
+                "Navegação em curso: o modo de co-piloto e a graduação só podem ser alterados numa nova rota.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
 
         Text("Tipo de rota (ajustado ao veículo)", style = MaterialTheme.typography.titleMedium)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {

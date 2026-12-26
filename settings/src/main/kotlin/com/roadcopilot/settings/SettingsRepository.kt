@@ -25,6 +25,8 @@ class SettingsRepository(context: Context) {
         val avoidHighways = booleanPreferencesKey("avoid_highways")
         val avoidUnpaved = booleanPreferencesKey("avoid_unpaved")
         val rallyMode = booleanPreferencesKey("rally_mode")
+        val coDriverMode = stringPreferencesKey("co_driver_mode")
+        val rallyGradingSystem = stringPreferencesKey("rally_grading_system")
         val routeStrategy = stringPreferencesKey("route_strategy")
         val vehicleCargoKg = doublePreferencesKey("vehicle_cargo_kg")
         val offlineFirst = booleanPreferencesKey("offline_first")
@@ -90,6 +92,8 @@ class SettingsRepository(context: Context) {
             avoidHighways = prefs[Keys.avoidHighways] ?: d.avoidHighways,
             avoidUnpaved = prefs[Keys.avoidUnpaved] ?: d.avoidUnpaved,
             rallyMode = prefs[Keys.rallyMode] ?: d.rallyMode,
+            coDriverMode = prefs[Keys.coDriverMode]?.let { runCatching { com.roadcopilot.routing.CoDriverMode.fromKey(it).name }.getOrDefault(d.coDriverMode) } ?: d.coDriverMode,
+            rallyGradingSystem = prefs[Keys.rallyGradingSystem]?.let { runCatching { com.roadcopilot.profile.RallyGradingSystem.fromKey(it).name }.getOrDefault(d.rallyGradingSystem) } ?: d.rallyGradingSystem,
             routeStrategy = runCatching { com.roadcopilot.routing.RouteStrategy.fromKey(prefs[Keys.routeStrategy] ?: d.routeStrategy).name }.getOrDefault(d.routeStrategy),
             vehicleCargoKg = (prefs[Keys.vehicleCargoKg] ?: d.vehicleCargoKg).coerceIn(0.0, 2000.0),
             offlineFirst = prefs[Keys.offlineFirst] ?: d.offlineFirst,
@@ -160,6 +164,8 @@ class SettingsRepository(context: Context) {
             prefs[Keys.avoidHighways] = s.avoidHighways
             prefs[Keys.avoidUnpaved] = s.avoidUnpaved
             prefs[Keys.rallyMode] = s.rallyMode
+            prefs[Keys.coDriverMode] = com.roadcopilot.routing.CoDriverMode.fromKey(s.coDriverMode).name
+            prefs[Keys.rallyGradingSystem] = com.roadcopilot.profile.RallyGradingSystem.fromKey(s.rallyGradingSystem).name
             prefs[Keys.routeStrategy] = s.routeStrategy
             prefs[Keys.vehicleCargoKg] = s.vehicleCargoKg.coerceIn(0.0, 2000.0)
             prefs[Keys.offlineFirst] = s.offlineFirst

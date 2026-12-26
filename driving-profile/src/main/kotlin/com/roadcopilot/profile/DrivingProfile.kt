@@ -8,6 +8,16 @@ enum class ProfileType { SMOOTH, DEFENSIVE, NORMAL, DYNAMIC, CUSTOM }
 
 enum class CopilotVerbosity { MINIMAL, NORMAL, DETAILED }
 
+/** Rally pace-note grading scale. Always 1 = tightest/lowest speed, highest number = fastest. */
+enum class RallyGradingSystem(val maxGrade: Int) {
+    SIX(6),
+    NINE(9);
+
+    companion object {
+        fun fromKey(key: String?): RallyGradingSystem = entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: SIX
+    }
+}
+
 @Serializable
 data class CurveAnnouncementSettings(
     /** Multiplier on stage lead times/distances. Safety floor: >= 0.85 in custom, built-ins >= 0.9. */

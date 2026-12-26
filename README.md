@@ -29,7 +29,7 @@ must point `sdk.dir` to the Android SDK (`/home/hdlrocha/android-sdk` here). Gra
 configured in `gradle.properties` (`org.gradle.java.home`).
 
 ```bash
-./gradlew test                 # 318 unit tests (JVM + Android local unit tests, 45 test classes)
+./gradlew test                 # 353 unit tests (JVM + Android local unit tests, 50 test classes)
 ./gradlew :app:assembleRelease # signed release APK (releases never publish debug builds)
 ./gradlew :app:assembleDebug   # optional local development build only
 cd docs && pdflatex ROAD_COPILOT_SPECIFICATION.tex   # and each other .tex document
@@ -45,7 +45,7 @@ the `gh-pages` branch:
 - Website: <https://hdlopesrocha.github.io/road-copilot/>
 - Releases and APKs: <https://github.com/hdlopesrocha/road-copilot/releases>
 - Latest signed release APK (direct): <https://github.com/hdlopesrocha/road-copilot/releases/latest/download/RoadCopilot-latest.apk>
-- Versioned release APK pattern: `RoadCopilot-vX.Y.Z.apk` (for example `RoadCopilot-v1.4.1.apk`)
+- Versioned release APK pattern: `RoadCopilot-vX.Y.Z.apk` (for example `RoadCopilot-v1.4.2.apk`)
 
 ```bash
 cd site
@@ -55,7 +55,7 @@ npm run dev                    # local preview at http://localhost:5173/road-cop
 ```
 
 APKs are built and attached to a GitHub Release by the workflow `.github/workflows/android-release.yml`
-when a version tag is pushed (for example `v1.4.1`). The workflow builds only the release variant
+when a version tag is pushed (for example `v1.4.2`). The workflow builds only the release variant
 (`isDebuggable = false`) and publishes `RoadCopilot-vX.Y.Z.apk` (from the tag), a
 `RoadCopilot-latest.apk` alias, `portugal-national-pack.zip` and `SHA256SUMS.txt`; debug APKs are
 never published. Release assets are named `RoadCopilot-vX.Y.Z.apk` across all releases. Additional European
@@ -176,6 +176,18 @@ and can be installed directly on Android.
   summaries and road-memory chatter are visual/replay-only and never mixed into TTS. Announcements
   are paced in real time: at most one new request per vehicle update, one speech at a time, stale
   targets behind the vehicle are discarded/skipped, and a short pause separates utterances.
+- **Rally Co-Driver mode**: select **Standard** or **Rally Co-Driver** when creating/planning a route
+  (independent of the dirt-road Rally mode). The choice is persisted in route snapshots, saved-route
+  entities (Room schema 7) and the navigation session, can be changed for new routes and is preserved
+  across recalculation. Pace notes are generated deterministically from actual route geometry and
+  explicit map/elevation data: left/right corner calls with configurable 1–6 or 1–9 grading, plus/minus,
+  hairpins, square corners, tightening/opening, long/short, linked `into`/`and` and measured
+  50/100/150/200 m distances, crest/dip from elevation analysis, narrowing, bridges, tunnels, fords,
+  roundabouts/junctions, surfaces and explicit hazards, localized PT/EN. A dedicated co-driver voice
+  profile (faster, slightly higher pitch, continuous bounded queue ahead) is applied only to rally
+  calls. Public-road safety is enforced: unsupported features are never invented, positive corner
+  cutting is never emitted, and the UI states that generated calls are estimates rather than certified
+  recce pace notes.
 - **Vehicle telemetry and diagnostics**: ELM327 protocol, Classic SPP + BLE GATT transports, 33 Mode 01
   PIDs, supported-PID discovery, unsupported/invalid/stale/disconnected states, speed-source manager
   (OBD vs GPS with explicit fallback and discrepancy), fuel estimates, DTC read/clear (explicit

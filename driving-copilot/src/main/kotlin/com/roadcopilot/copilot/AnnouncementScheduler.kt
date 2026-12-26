@@ -21,7 +21,7 @@ data class SpeechValidation(val valid: Boolean, val reason: String)
 object SpeechRequestValidator {
     private val routeGuidanceCategories = setOf(
         AnnouncementCategory.NAVIGATION, AnnouncementCategory.CURVE,
-        AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION,
+        AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION, AnnouncementCategory.RALLY,
     )
 
     fun validate(request: SpeechRequest, context: SpeechValidationContext): SpeechValidation {
@@ -151,7 +151,7 @@ class AnnouncementScheduler {
         }
         if (!candidate.routeBound || candidate.category !in setOf(
                 AnnouncementCategory.NAVIGATION, AnnouncementCategory.CURVE,
-                AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION,
+                AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION, AnnouncementCategory.RALLY,
             )
         ) {
             return InterruptionDecision(false, "OPTIONAL_CANNOT_INTERRUPT")
@@ -162,7 +162,9 @@ class AnnouncementScheduler {
     fun urgency(request: SpeechRequest, context: SpeechValidationContext): PlaybackUrgency = when {
         request.priority == AnnouncementPriority.CRITICAL_VEHICLE_SAFETY -> PlaybackUrgency.CRITICAL_SAFETY
         request.category == AnnouncementCategory.NAVIGATION && isMandatoryImminent(request, context) -> PlaybackUrgency.MANDATORY_IMMINENT_MANEUVER
-        request.category in setOf(AnnouncementCategory.CURVE, AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION) -> PlaybackUrgency.SAFETY_ALERT
+        request.category in setOf(
+            AnnouncementCategory.CURVE, AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION, AnnouncementCategory.RALLY,
+        ) -> PlaybackUrgency.SAFETY_ALERT
         request.category == AnnouncementCategory.NAVIGATION -> PlaybackUrgency.SAFETY_ALERT
         request.category in setOf(AnnouncementCategory.GEAR_ADVICE, AnnouncementCategory.DIAGNOSTIC, AnnouncementCategory.TRIP_INFO) -> PlaybackUrgency.INFORMATIONAL
         else -> PlaybackUrgency.OPTIONAL_INFO

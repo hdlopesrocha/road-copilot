@@ -44,6 +44,8 @@ import com.roadcopilot.profile.BuiltInProfiles.DYNAMIC_ID
 import com.roadcopilot.profile.BuiltInProfiles.NORMAL_ID
 import com.roadcopilot.profile.BuiltInProfiles.SMOOTH_ID
 import com.roadcopilot.profile.CopilotVerbosity
+import com.roadcopilot.profile.RallyGradingSystem
+import com.roadcopilot.routing.CoDriverMode
 import com.roadcopilot.profile.ProfileBounds
 import com.roadcopilot.profile.ProfileType
 import com.roadcopilot.settings.AppSettings
@@ -205,6 +207,19 @@ fun SettingsScreen(vm: AppViewModel, modifier: Modifier = Modifier) {
 
         SectionCard(title = "Voz") {
             SwitchRow("Saída de voz ativada", settings.voiceOutputEnabled, { v -> update { it.copy(voiceOutputEnabled = v) } }, "Quando desativada, os anúncios continuam a ser gerados e registados (todas as curvas continuam cobertas), mas não são reproduzidos.")
+            val coDriverMode = CoDriverMode.fromKey(settings.coDriverMode)
+            InfoRow("Modo de co-piloto", if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) "Rally Co-Driver" else "Standard", emphasize = coDriverMode == CoDriverMode.RALLY_CO_DRIVER)
+            if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) {
+                Text("Graduação das notas", style = MaterialTheme.typography.bodyLarge)
+                ChipRow(
+                    listOf(RallyGradingSystem.SIX.name to "1–6 (1 apertada · 6 rápida)", RallyGradingSystem.NINE.name to "1–9 (1 apertada · 9 rápida)"),
+                    RallyGradingSystem.fromKey(settings.rallyGradingSystem).name,
+                ) { value -> vm.setRallyGradingSystem(RallyGradingSystem.fromKey(value)) }
+                Text(
+                    "O Rally Co-Driver usa um perfil de voz próprio (direto, focado e ritmado). A graduação aplica-se a novas rotas e mantém-se consistente em toda a rota. Os apelos são estimativas a partir da geometria e dados do mapa, não reconhecimento certificado; cumpra sempre o código da estrada.",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             val currentTts = ttsState
             InfoRow("Estado do motor TTS", when (currentTts) { is TtsState.Ready -> "Pronto"; is TtsState.Error -> "Erro (${currentTts.message})"; is TtsState.LanguageUnavailable -> "Idioma indisponível (${currentTts.language})"; TtsState.Initializing -> "A inicializar"; TtsState.Uninitialized -> "Não iniciado" })
             InfoRow("Idioma / velocidade (perfil)", "${profile.configuration.voice.language} · ${formatNumber(profile.configuration.voice.speechRate.toDouble(), 2)}")

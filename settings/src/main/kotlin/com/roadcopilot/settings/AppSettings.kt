@@ -14,6 +14,10 @@ data class AppSettings(
     val avoidHighways: Boolean = false,
     val avoidUnpaved: Boolean = false,
     val rallyMode: Boolean = false,
+    // Co-driver guidance mode: STANDARD or RALLY_CO_DRIVER (independent of dirt-road rallyMode)
+    val coDriverMode: String = "STANDARD",
+    // Rally pace-note grading scale: SIX (1-6) or NINE (1-9)
+    val rallyGradingSystem: String = "SIX",
     val routeStrategy: String = "BALANCED", // RouteStrategy enum key
     val vehicleCargoKg: Double = 0.0,
     val offlineFirst: Boolean = true,

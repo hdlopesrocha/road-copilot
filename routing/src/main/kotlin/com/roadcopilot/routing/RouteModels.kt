@@ -3,6 +3,14 @@ package com.roadcopilot.routing
 import com.roadcopilot.geo.GeoPoint
 import java.util.Locale
 
+enum class CoDriverMode {
+    STANDARD, RALLY_CO_DRIVER;
+
+    companion object {
+        fun fromKey(key: String?): CoDriverMode = entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: STANDARD
+    }
+}
+
 enum class RoutingProfile(val osrmProfile: String, val valhallaCosting: String) {
     CAR("driving", "auto"), BICYCLE("bike", "bicycle"), FOOT("foot", "pedestrian");
 
@@ -47,6 +55,8 @@ data class Route(
     val avoidHighways: Boolean = false,
     val avoidUnpaved: Boolean = false,
     val rallyMode: Boolean = false,
+    /** Co-driver guidance mode persisted with the route; independent of dirt-road [rallyMode]. */
+    val coDriverMode: CoDriverMode = CoDriverMode.STANDARD,
     val isOffline: Boolean = false,
     val dataSource: String = providerId,
 )

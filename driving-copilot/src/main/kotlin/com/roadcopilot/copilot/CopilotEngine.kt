@@ -1,5 +1,8 @@
 package com.roadcopilot.copilot
 
+import com.roadcopilot.copilot.rally.RallyPaceNote
+import com.roadcopilot.copilot.rally.RallyPaceNoteGenerator
+import com.roadcopilot.copilot.rally.RallyVoiceProfile
 import com.roadcopilot.curve.CurveCategory
 import com.roadcopilot.curve.CurveSegment
 import com.roadcopilot.curve.CurveSequence
@@ -11,6 +14,8 @@ import com.roadcopilot.hazard.MappingStatus
 import com.roadcopilot.navigation.NavigationState
 import com.roadcopilot.profile.CopilotPolicy
 import com.roadcopilot.profile.CopilotVerbosity
+import com.roadcopilot.profile.RallyGradingSystem
+import com.roadcopilot.routing.CoDriverMode
 import com.roadcopilot.routing.ManeuverType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,6 +42,10 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
 
     private var route: com.roadcopilot.road.RouteAnalysis? = null
     private var generation: Long = 0L
+    private var coDriverMode: CoDriverMode = CoDriverMode.STANDARD
+    private var rallyGradingSystem: RallyGradingSystem = RallyGradingSystem.SIX
+    private var rallyNotes: List<RallyPaceNote> = emptyList()
+    private var rallyCursor: Int = 0
     private var sessionId: String = ""
     private var initialized = false
     @Volatile private var speechActive = false
@@ -74,6 +83,14 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
 
     fun currentPolicy(): CopilotPolicy = policy
 
+    /** Selects the co-driver guidance mode for the next route/session (Standard or Rally Co-Driver). */
+    fun setCoDriverMode(mode: CoDriverMode, gradingSystem: RallyGradingSystem = rallyGradingSystem) {
+        coDriverMode = mode
+        rallyGradingSystem = gradingSystem
+    }
+
+    fun currentCoDriverMode(): CoDriverMode = coDriverMode
+
     /** Called by the audio loop when an utterance starts; prevents queuing a backlog while speaking. */
     fun onSpeechStarted() { speechActive = true }
 
@@ -89,6 +106,8 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         analysis: com.roadcopilot.road.RouteAnalysis,
         newGeneration: Long,
         newSessionId: String = sessionId,
+        mode: CoDriverMode? = null,
+        gradingSystem: RallyGradingSystem? = null,
     ): List<SpeechRequest> {
         if (newSessionId == sessionId && sessionId.isNotEmpty() && newGeneration < generation) {
             recordDecision(0L, 0.0, null, "REJECTED_STALE_ROUTE", "generation $newGeneration < $generation")
@@ -102,6 +121,12 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         }
         route = analysis
         generation = newGeneration
+        if (mode != null) coDriverMode = mode
+        if (gradingSystem != null) rallyGradingSystem = gradingSystem
+        rallyCursor = 0
+        rallyNotes = if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) {
+            runCatching { RallyPaceNoteGenerator.generate(analysis, rallyGradingSystem, policy.language) }.getOrDefault(emptyList())
+        } else emptyList()
         initialized = false
         lastMoving = true
         skippedCurves = emptySet()
@@ -122,7 +147,8 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         }
         _snapshot.value = CopilotSnapshot(
             timestampMillis = 0, routeGeneration = generation, progressMeters = 0.0, hasActiveRoute = true,
-            sessionId = sessionId,
+            sessionId = sessionId, coDriverMode = coDriverMode,
+            nextPaceNoteText = if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) rallyNotes.firstOrNull()?.text(policy.language) else null,
         )
         return cancelled
     }
@@ -139,9 +165,14 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         deliveredManeuverKeys.clear(); deliveredCurveIds.clear()
         deferredHazards.clear(); deferredSinceProgress = null; deferredSinceMillis = null
         skippedCurves = emptySet()
+        rallyNotes = emptyList()
+        rallyCursor = 0
         lastAnnouncementText = null
         externalHistory.clear()
-        _snapshot.value = CopilotSnapshot(timestampMillis = 0, routeGeneration = generation, progressMeters = 0.0, sessionId = sessionId)
+        _snapshot.value = CopilotSnapshot(
+            timestampMillis = 0, routeGeneration = generation, progressMeters = 0.0, sessionId = sessionId,
+            coDriverMode = coDriverMode,
+        )
     }
 
     fun hasAnnouncedCurve(curveId: String): Boolean = curveId in announcedCurves
@@ -188,6 +219,7 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         if (stateInvalid || lowConfidence) {
             val reason = if (stateInvalid) "navigation_state_${state.navigationState ?: "invalid"}" else "low_confidence"
             val cancelled = queue.removeIf { it.routeBound }
+            if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) rewindRallyCursorForCancelled(cancelled)
             cancelled.forEach { recordDecision(state.timestampMillis, progress, state.navigationState, "QUEUE_CANCELLED", reason, it.id, it.category, it.targetId) }
             val remaining = queue.removeIf {
                 it.category == AnnouncementCategory.NAVIGATION && (
@@ -211,7 +243,19 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         // utterance ends, the next location tick announces only the next due/nearest event, at most
         // one new request per update. Route maneuvers first so turn-by-turn guidance is never
         // starved by hazard or curve chatter, then hazards/elevation, then curves.
-        if (!speechActive) {
+        if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) {
+            scheduleRally(state, progress, speed, newly)
+            if (newly.isEmpty()) {
+                recordDecision(
+                    state.timestampMillis, progress, state.navigationState, "SILENT",
+                    if (speechActive) "SPEECH_ACTIVE" else "NO_EVENT_DUE",
+                )
+            } else {
+                newly.forEach {
+                    recordDecision(state.timestampMillis, progress, state.navigationState, "SCHEDULED", "${it.category}:${it.stage}", it.id, it.category, it.targetId)
+                }
+            }
+        } else if (!speechActive) {
             scheduleManeuvers(analysis, state, progress, speed, newly)
             if (newly.isEmpty()) scheduleHazards(state, progress, speed, newly)
             if (newly.isEmpty()) scheduleCurves(analysis, state, progress, speed, newly)
@@ -228,13 +272,19 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         queue.dropObsolete(progress).forEach {
             recordDecision(state.timestampMillis, progress, state.navigationState, "QUEUE_CANCELLED", "target_passed", it.id, it.category, it.targetId)
         }
-        updateSnapshot(analysis, state, progress, if (speechActive) "speech_active" else if (newly.isNotEmpty()) "scheduled" else "no_event_due")
+        val decisionReason = if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) {
+            if (newly.isNotEmpty()) "scheduled" else if (speechActive) "speech_active" else "no_event_due"
+        } else {
+            if (speechActive) "speech_active" else if (newly.isNotEmpty()) "scheduled" else "no_event_due"
+        }
+        updateSnapshot(analysis, state, progress, decisionReason)
         return newly
     }
 
     /** Invalidates route-bound queue entries (rerouting, stop, off-route, confidence degradation). */
     fun invalidateRouteGuidance(reason: String, timestampMillis: Long = 0L, progressMeters: Double = 0.0, state: NavigationState? = null): List<SpeechRequest> {
         val cancelled = queue.removeIf { it.routeBound }
+        if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) rewindRallyCursorForCancelled(cancelled)
         cancelled.forEach {
             recordDecision(timestampMillis, progressMeters, state, "QUEUE_CANCELLED", reason, it.id, it.category, it.targetId)
         }
@@ -279,6 +329,62 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
             request.id, request.category, request.targetId,
         )
         return requeued
+    }
+
+    // ------------------------------------------------------------------ rally co-driver
+
+    /**
+     * Continuous anticipatory pace-note scheduling. Notes are emitted strictly in route order,
+     * each once per route generation, computed from actual geometry offsets. Upcoming notes are
+     * queued ahead while TTS is finishing the active call so short calls stay rhythmic and
+     * continuous; stale notes are rejected by generation/target checks and dropObsolete.
+     */
+    /** Re-arms cancelled-but-not-yet-passed rally notes after a transient invalid state recovers. */
+    private fun rewindRallyCursorForCancelled(cancelled: List<SpeechRequest>) {
+        val earliest = cancelled.filter { it.category == AnnouncementCategory.RALLY }
+            .mapNotNull { it.targetStartOffsetMeters }.minOrNull() ?: return
+        val index = rallyNotes.indexOfFirst { it.targetOffsetMeters >= earliest - 1e-6 }
+        if (index >= 0 && index < rallyCursor) rallyCursor = index
+    }
+
+    private fun scheduleRally(state: CopilotVehicleState, progress: Double, speed: Double, out: MutableList<SpeechRequest>) {
+        val notes = rallyNotes
+        if (notes.isEmpty()) return
+        while (rallyCursor < notes.size && notes[rallyCursor].targetOffsetMeters < progress - RallyVoiceProfile.STALE_PAST_METERS) {
+            rallyCursor++
+        }
+        while (rallyCursor < notes.size && queue.size() < RallyVoiceProfile.MAX_QUEUED_NOTES) {
+            val note = notes[rallyCursor]
+            val text = note.text(policy.language)
+            if (text.isBlank()) {
+                rallyCursor++
+                continue
+            }
+            val speechSeconds = CopilotMessages.estimateSpeechDurationMillis(text, RallyVoiceProfile.SPEECH_RATE) / 1000.0
+            val lead = (speed * (speechSeconds + RallyVoiceProfile.RESPONSE_MARGIN_SECONDS))
+                .coerceIn(RallyVoiceProfile.MIN_LEAD_METERS, RallyVoiceProfile.MAX_LEAD_METERS)
+            val distance = note.targetOffsetMeters - progress
+            if (distance > lead) break
+            rallyCursor++
+            emit(
+                category = AnnouncementCategory.RALLY,
+                priority = AnnouncementPriority.NAVIGATION_MANEUVER,
+                stage = AnnouncementStage.PACE_NOTE,
+                targetType = SpeechTargetType.PACE_NOTE,
+                targetId = note.id,
+                curveId = null,
+                hazardId = null,
+                targetStart = note.targetOffsetMeters,
+                targetEnd = note.endOffsetMeters,
+                distance = distance.coerceAtLeast(0.0),
+                text = text,
+                mustBeSpoken = false,
+                createdAtMillis = state.timestampMillis,
+                out = out,
+                requiredConfidence = 0.30,
+                expiresAtMillis = state.timestampMillis + 30_000L,
+            )
+        }
     }
 
     // ------------------------------------------------------------------ curves
@@ -813,25 +919,29 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
         expiresAtMillis: Long? = null,
         routeBound: Boolean = category in setOf(
             AnnouncementCategory.NAVIGATION, AnnouncementCategory.CURVE,
-            AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION,
+            AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION, AnnouncementCategory.RALLY,
         ),
         targetEnd: Double? = null,
     ): SpeechRequest {
         val defaultExpiry = when (category) {
             AnnouncementCategory.NAVIGATION -> if (stage == AnnouncementStage.MANEUVER_NOW) 12_000L else 45_000L
             AnnouncementCategory.CURVE, AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION -> 60_000L
+            AnnouncementCategory.RALLY -> 30_000L
             else -> 30_000L
         }
         val defaultConfidence = when (category) {
             AnnouncementCategory.NAVIGATION -> 0.45
             AnnouncementCategory.CURVE -> 0.35
             AnnouncementCategory.HAZARD, AnnouncementCategory.ELEVATION -> 0.30
+            AnnouncementCategory.RALLY -> 0.30
             else -> 0.0
         }
+        val rallyRequest = category == AnnouncementCategory.RALLY
         return SpeechRequest(
             id = nextId++, routeGeneration = generation, category = category, priority = priority, stage = stage,
             targetType = targetType, targetId = targetId, text = text, language = policy.language,
-            speechRate = policy.speechRate, voiceName = policy.voiceName, createdAtMillis = createdAtMillis,
+            speechRate = if (rallyRequest) RallyVoiceProfile.SPEECH_RATE else policy.speechRate,
+            voiceName = policy.voiceName, createdAtMillis = createdAtMillis,
             targetStartOffsetMeters = targetStart, scheduledDistanceMeters = distance, mustBeSpoken = mustBeSpoken,
             curveId = curveId, hazardId = hazardId,
             sessionId = sessionId,
@@ -839,6 +949,7 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
             requiredConfidence = if (requiredConfidence > 0.0) requiredConfidence else defaultConfidence,
             targetEndOffsetMeters = targetEnd,
             routeBound = routeBound,
+            pitch = if (rallyRequest) RallyVoiceProfile.PITCH else null,
         )
     }
 
@@ -916,6 +1027,8 @@ class CopilotEngine(initialPolicy: CopilotPolicy, private var policy: CopilotPol
             sessionId = sessionId, navigationState = state.navigationState, snapshotVersion = state.snapshotVersion,
             gpsConfidence = state.gpsConfidence, routeMatchConfidence = state.routeMatchConfidence,
             nextManeuverLifecycle = state.nextManeuverLifecycle, lastDecisionReason = decisionReason,
+            coDriverMode = coDriverMode,
+            nextPaceNoteText = if (coDriverMode == CoDriverMode.RALLY_CO_DRIVER) rallyNotes.getOrNull(rallyCursor)?.text(policy.language) else null,
         )
     }
 

@@ -78,6 +78,8 @@ import com.roadcopilot.offline.OfflineRouter
 import com.roadcopilot.offlinemaps.GeometryJson
 import com.roadcopilot.profile.DrivingProfile
 import com.roadcopilot.profile.DrivingProfileEngine
+import com.roadcopilot.profile.RallyGradingSystem
+import com.roadcopilot.routing.CoDriverMode
 import com.roadcopilot.routing.GpxCodec
 import com.roadcopilot.routing.GpxJoinPlanner
 import com.roadcopilot.routing.OsrmRoutingProvider
@@ -193,6 +195,8 @@ data class NavigationUiState(
     val waypoints: List<GeoPoint> = emptyList(),
     /** Display names matching [waypoints], used by the route creation UI. */
     val waypointNames: List<String> = emptyList(),
+    /** Co-driver guidance mode selected for the planned/active route. */
+    val coDriverMode: CoDriverMode = CoDriverMode.STANDARD,
 )
 
 /**
@@ -218,6 +222,9 @@ class NavigationSessionManager @Inject constructor(
     private var activeRoute: Route? = null
     private var activeAnalysis: RouteAnalysis? = null
     private var activeRouteId: String? = null
+    private var activeGradingSystem: RallyGradingSystem = RallyGradingSystem.SIX
+    /** Immediately reflects a grading change made in UI before DataStore finishes writing. */
+    private var pendingGradingSystem: RallyGradingSystem? = null
     /** OSM corridor captured with the active route snapshot, used as an offline fallback for recalculation. */
     private var activeCorridor: OsmCorridor? = null
     private var activeCorridorGraph: OfflineRoadGraph? = null
@@ -725,6 +732,7 @@ class NavigationSessionManager @Inject constructor(
         if (_ui.value.active || _ui.value.planning) return
         val trailEnd = trailRoute.geometry.lastOrNull() ?: return
         val language = container.activePolicy.language
+        val selectedMode = desiredCoDriverMode(container.settingsRepository.current())
         _ui.update {
             it.copy(
                 planning = true, error = null, notice = null, origin = origin, originName = originName,
@@ -741,7 +749,7 @@ class NavigationSessionManager @Inject constructor(
                 corridorOverride = null, language = language, profileOverride = profileOverride,
             )
         }.onSuccess { (rawRoute, offlineUsed, notice) ->
-            val route = runCatching { normalizeRoute(rawRoute) }.getOrElse { e ->
+            val route = runCatching { normalizeRoute(rawRoute).copy(coDriverMode = selectedMode) }.getOrElse { e ->
                 _ui.update { it.copy(planning = false, error = e.message ?: "Geometria de rota GPX inválida.") }
                 return@onSuccess
             }
@@ -751,7 +759,7 @@ class NavigationSessionManager @Inject constructor(
                     planning = false, plannedRoutes = listOf(route), selectedRouteIndex = 0, route = route,
                     origin = origin, originName = originName, destination = trailEnd, destinationName = destinationName,
                     offlineRouteUsed = offlineUsed, offlineMode = !isNetworkAvailable(), notice = notice, error = null,
-                    routeRanking = null, plannedSavedRouteId = null,
+                    routeRanking = null, plannedSavedRouteId = null, coDriverMode = selectedMode,
                 )
             }
         }.onFailure { e ->
@@ -799,8 +807,9 @@ class NavigationSessionManager @Inject constructor(
             Triple(result, settings, vehicle)
         }.onSuccess { (triple, settings, vehicle) ->
             val (response, offlineUsed, notice) = triple
+            val plannedMode = desiredCoDriverMode(settings)
             val routes = runCatching {
-                (listOf(response.primary) + response.alternatives).map { normalizeRoute(it) }
+                (listOf(response.primary) + response.alternatives).map { normalizeRoute(it).copy(coDriverMode = plannedMode) }
             }.getOrElse { e ->
                 _ui.update { it.copy(planning = false, error = e.message ?: "Geometria de rota inválida.") }
                 return@onSuccess
@@ -816,6 +825,7 @@ class NavigationSessionManager @Inject constructor(
                     offlineRouteUsed = offlineUsed, offlineMode = !isNetworkAvailable(), notice = notice, error = null, routeRanking = ranking,
                     origin = origin, originName = originName, destination = destination, destinationName = name,
                     waypoints = cleanedWaypoints, waypointNames = cleanedWaypointNames,
+                    coDriverMode = selectedRoute.coDriverMode,
                 )
             }
         }.onFailure { e ->
@@ -955,6 +965,37 @@ class NavigationSessionManager @Inject constructor(
     fun clearError() { _ui.update { it.copy(error = null) } }
     fun clearNotice() { _ui.update { it.copy(notice = null) } }
 
+    /** Selects Standard or Rally Co-Driver for a new/planned route; locked while navigating. */
+    fun setCoDriverMode(mode: CoDriverMode) {
+        if (_ui.value.active) {
+            _ui.update { it.copy(error = "Termine a navegação para alterar o modo de co-piloto.") }
+            return
+        }
+        _ui.update { state ->
+            state.copy(
+                coDriverMode = mode,
+                plannedRoutes = state.plannedRoutes.map { it.copy(coDriverMode = mode) },
+                route = state.route?.copy(coDriverMode = mode),
+            )
+        }
+        scope.launch {
+            runCatching { container.settingsRepository.update { it.copy(coDriverMode = mode.name) } }
+        }
+    }
+
+    /** Selects the 1–6 or 1–9 pace-note grading scale used for new routes. */
+    fun setRallyGradingSystem(system: RallyGradingSystem) {
+        pendingGradingSystem = system
+        scope.launch {
+            runCatching { container.settingsRepository.update { it.copy(rallyGradingSystem = system.name) } }
+        }
+    }
+
+    /** Keeps an in-progress planned route's selected mode even if the settings write is in flight. */
+    private fun desiredCoDriverMode(settings: AppSettings): CoDriverMode =
+        if (_ui.value.route != null || _ui.value.plannedRoutes.isNotEmpty()) _ui.value.coDriverMode
+        else CoDriverMode.fromKey(settings.coDriverMode)
+
     suspend fun startNavigation() {
         if (_ui.value.active || _ui.value.planning) return
         val ui = _ui.value
@@ -963,9 +1004,10 @@ class NavigationSessionManager @Inject constructor(
         val destName = ui.destinationName ?: "Destino"
         val trail = plannedGpxTrail ?: if (route.providerId == "gpx") route else null
         activeWaypoints = if (trail == null) ui.waypoints else emptyList()
+        val selectedMode = route.coDriverMode
         val prepared = runCatching {
             val p = prepareStartRoute(route, dest, destName, trail, savedCorridor = null, waypoints = activeWaypoints)
-            p.copy(route = normalizeRoute(p.route))
+            p.copy(route = normalizeRoute(p.route).copy(coDriverMode = selectedMode))
         }.getOrElse { e ->
             _ui.update { it.copy(error = e.message ?: "Não foi possível preparar a rota a partir da posição atual.") }
             return
@@ -975,6 +1017,7 @@ class NavigationSessionManager @Inject constructor(
                 plannedRoutes = listOf(prepared.route), selectedRouteIndex = 0, route = prepared.route,
                 origin = prepared.origin, originName = prepared.originName,
                 destination = prepared.destination, destinationName = prepared.destinationName,
+                coDriverMode = selectedMode,
             )
         }
         beginSession(
@@ -991,9 +1034,12 @@ class NavigationSessionManager @Inject constructor(
         activeWaypoints = emptyList()
         val destName = entity.destinationName ?: entity.name ?: "Destino"
         _ui.update { it.copy(analyzing = true, error = null, notice = null, destinationName = destName) }
+        val plannedSame = _ui.value.plannedSavedRouteId == entity.id
+        val plannedMode = _ui.value.coDriverMode
         val preparedResult = runCatching {
             val rawLoaded = container.snapshotStore.load(entity) ?: error("O instantâneo offline desta rota não está disponível.")
-            val normalizedRoute = normalizeRoute(rawLoaded.route)
+            val effectiveMode = if (plannedSame) plannedMode else rawLoaded.route.coDriverMode
+            val normalizedRoute = normalizeRoute(rawLoaded.route).copy(coDriverMode = effectiveMode)
             val normalizedRequest = rawLoaded.request.copy(
                 routeId = entity.id, geometry = normalizedRoute.geometry, steps = normalizedRoute.steps,
             )
@@ -1002,7 +1048,8 @@ class NavigationSessionManager @Inject constructor(
             val isGpx = entity.providerId == "gpx" || loaded.route.providerId == "gpx"
             val trail = if (isGpx) loaded.route else null
             val prepared = prepareStartRoute(loaded.route, dest, destName, trail, loaded.request.corridor)
-            val normalizedPrepared = if (prepared.route === loaded.route) prepared else prepared.copy(route = normalizeRoute(prepared.route))
+            val normalizedPrepared = (if (prepared.route === loaded.route) prepared else prepared.copy(route = normalizeRoute(prepared.route)))
+                .let { p -> p.copy(route = p.route.copy(coDriverMode = effectiveMode)) }
             loaded to normalizedPrepared
         }
         preparedResult.onSuccess { (loaded, prepared) ->
@@ -1011,6 +1058,7 @@ class NavigationSessionManager @Inject constructor(
                 it.copy(
                     analyzing = false, destination = prepared.destination, origin = prepared.origin,
                     originName = prepared.originName, destinationName = destName,
+                    coDriverMode = prepared.route.coDriverMode,
                 )
             }
             if (reuseSavedAnalysis) {
@@ -1118,7 +1166,11 @@ class NavigationSessionManager @Inject constructor(
                 offlineRouteUsed = true, offlineMode = !isNetworkAvailable(), routeRanking = null,
                 notice = "Rota carregada do gestor de rotas. Toque em Iniciar navegação para navegar.",
                 waypoints = emptyList(), waypointNames = emptyList(),
+                coDriverMode = route.coDriverMode,
             )
+        }
+        scope.launch {
+            runCatching { container.settingsRepository.update { it.copy(coDriverMode = route.coDriverMode.name) } }
         }
     }
 
@@ -1142,7 +1194,7 @@ class NavigationSessionManager @Inject constructor(
         }
         val id = "route-" + now
         val request = RouteAnalysisRequest(routeId = id, geometry = route.geometry, steps = route.steps, nowMillis = now)
-        val snapshotPath = runCatching { container.snapshotStore.save(id, request, now, rallyMode = route.rallyMode) }.getOrNull()
+        val snapshotPath = runCatching { container.snapshotStore.save(id, request, now, rallyMode = route.rallyMode, coDriverMode = route.coDriverMode) }.getOrNull()
         val dest = destinationPoint ?: ui.destination ?: route.geometry.last()
         val destName = ui.destinationName ?: requestedName ?: "Rota guardada"
         val entity = RouteEntity(
@@ -1153,6 +1205,7 @@ class NavigationSessionManager @Inject constructor(
             providerId = route.providerId, geometryJson = GeometryJson.encode(route.geometry), stepsJson = stepsJson(route),
             avoidTolls = route.avoidTolls, avoidHighways = route.avoidHighways, avoidUnpaved = route.avoidUnpaved,
             isOfflineCapable = snapshotPath != null, snapshotPath = snapshotPath, createdAt = now,
+            coDriverMode = route.coDriverMode.name,
         )
         db.routeDao().upsertRoute(entity)
         _ui.update { it.copy(notice = "Rota guardada no gestor de rotas: ${entity.name ?: destName}.") }
@@ -1169,7 +1222,8 @@ class NavigationSessionManager @Inject constructor(
         val profile = RoutePlanPolicy.effectiveProfile(vehicle, RoutingProfile.fromKey(settings.routingProfile))
         val speed = RoutePlanPolicy.averageSpeedKmh(profile, vehicle)
         val language = container.activePolicy.language
-        val route = GpxCodec.toRoute(track, profile, speed, language)
+        val selectedMode = CoDriverMode.fromKey(settings.coDriverMode)
+        val route = GpxCodec.toRoute(track, profile, speed, language).copy(coDriverMode = selectedMode)
         val elevation = GpxCodec.elevationSamples(track)?.map { ElevationSample(it.first, it.second) }
         val now = container.time.nowMillis()
         val id = "gpx-" + now
@@ -1177,7 +1231,7 @@ class NavigationSessionManager @Inject constructor(
             routeId = id, geometry = route.geometry, steps = route.steps,
             elevationSamples = elevation, nowMillis = now,
         )
-        val snapshotPath = container.snapshotStore.save(id, request, now, rallyMode = false)
+        val snapshotPath = container.snapshotStore.save(id, request, now, rallyMode = false, coDriverMode = selectedMode)
         val entity = RouteEntity(
             id = id, name = name, originName = "GPX", destinationName = name,
             originLat = route.geometry.first().latitude, originLon = route.geometry.first().longitude,
@@ -1186,6 +1240,7 @@ class NavigationSessionManager @Inject constructor(
             providerId = "gpx", geometryJson = GeometryJson.encode(route.geometry), stepsJson = stepsJson(route),
             avoidTolls = false, avoidHighways = profile == RoutingProfile.BICYCLE, avoidUnpaved = false,
             isOfflineCapable = true, snapshotPath = snapshotPath, createdAt = now,
+            coDriverMode = selectedMode.name,
         )
         db.routeDao().upsertRoute(entity)
         entity
@@ -1203,7 +1258,7 @@ class NavigationSessionManager @Inject constructor(
         runCatching {
             val now = container.time.nowMillis()
             var snapshotPath: String? = null
-            if (request != null) snapshotPath = runCatching { container.snapshotStore.save(routeId, request, now, rallyMode = route.rallyMode) }.getOrNull()
+            if (request != null) snapshotPath = runCatching { container.snapshotStore.save(routeId, request, now, rallyMode = route.rallyMode, coDriverMode = route.coDriverMode) }.getOrNull()
             val geometryJson = GeometryJson.encode(route.geometry)
             val stepsJson = stepsJson(route)
             val dest = destinationPoint ?: route.geometry.last()
@@ -1218,6 +1273,7 @@ class NavigationSessionManager @Inject constructor(
                     providerId = route.providerId, geometryJson = geometryJson, stepsJson = stepsJson, avoidTolls = route.avoidTolls,
                     avoidHighways = route.avoidHighways, avoidUnpaved = route.avoidUnpaved, isOfflineCapable = snapshotPath != null,
                     snapshotPath = snapshotPath ?: existing?.snapshotPath, createdAt = existing?.createdAt ?: now,
+                    coDriverMode = route.coDriverMode.name,
                 ),
             )
             dao.deleteRoadSegments(routeId); dao.deleteCurves(routeId); dao.deleteHazards(routeId)
@@ -1287,6 +1343,7 @@ class NavigationSessionManager @Inject constructor(
                     destLat = destination.latitude, destLon = destination.longitude, distanceMeters = route.distanceMeters,
                     durationSeconds = route.durationSeconds, profile = route.profile.name, providerId = route.providerId,
                     geometryJson = "[]", stepsJson = "[]", createdAt = container.time.nowMillis(),
+                    coDriverMode = route.coDriverMode.name,
                 ))?.let { request = it.request }
             } else {
                 val result = analyzeRoute(route, routeId)
@@ -1300,12 +1357,17 @@ class NavigationSessionManager @Inject constructor(
             activeGpxTrail = gpxTrailRoute
             plannedGpxTrail = null
             persistRouteAndAnalysis(route, routeId, destinationName, request, analysis)
-            container.snapshotStore.snapshotFile(routeId).let { if (request != null && !it.exists()) runCatching { container.snapshotStore.save(routeId, request!!, container.time.nowMillis(), rallyMode = route.rallyMode) } }
+            container.snapshotStore.snapshotFile(routeId).let { if (request != null && !it.exists()) runCatching { container.snapshotStore.save(routeId, request!!, container.time.nowMillis(), rallyMode = route.rallyMode, coDriverMode = route.coDriverMode) } }
 
             val newSessionId = UUID.randomUUID().toString()
             sessionId = newSessionId
             generation = routeAuthority.beginSession(newSessionId, routeId)
             activeRoute = route; activeAnalysis = analysis; activeRouteId = routeId
+            val sessionSettings = container.settingsRepository.current()
+            if (sessionSettings.coDriverMode != route.coDriverMode.name) {
+                runCatching { container.settingsRepository.update { it.copy(coDriverMode = route.coDriverMode.name) } }
+            }
+            activeGradingSystem = pendingGradingSystem ?: RallyGradingSystem.fromKey(sessionSettings.rallyGradingSystem)
             val pipeline = NavigationPipeline(
                 sessionId = newSessionId, routeGeneration = generation, routeId = routeId,
                 geometry = route.geometry, steps = route.steps, events = mapRouteEvents(analysis),
@@ -1315,7 +1377,10 @@ class NavigationSessionManager @Inject constructor(
             navigationPipeline = pipeline
             rerouteToken = null
             recalcJob?.cancel(); recalcJob = null
-            container.copilotEngine.onRoute(analysis, generation, newSessionId)
+            container.copilotEngine.onRoute(
+                analysis, generation, newSessionId,
+                mode = route.coDriverMode, gradingSystem = activeGradingSystem,
+            )
             container.gearAdvisor.reset(); container.setGearResult(null)
             lastAlertHazardId = null; arrivalHandled = false; recalculating = false; lastRecalcAttemptAt = 0L; manualGearOverride = null
             previousObservedGear = null; previousObservedRpm = null; lastFix = null; lastFixTimestamp = 0L; lastFixReceivedAtMillis = 0L
@@ -1380,7 +1445,7 @@ class NavigationSessionManager @Inject constructor(
                     gpsPosition = null, gpsBearingDegrees = null, gpsSpeedKmh = null,
                     currentRouteId = routeId, profileName = profile.name, profileType = profile.profileType.name,
                     snapshot = container.copilotEngine.snapshot.value, plannedRoutes = listOf(route), routeRanking = null, plannedSavedRouteId = null,
-                    nearbyRoads = nearbyRoadsFrom(request?.corridor),
+                    nearbyRoads = nearbyRoadsFrom(request?.corridor), coDriverMode = route.coDriverMode,
                 )
             }
             NavigationService.start(
@@ -2065,7 +2130,8 @@ class NavigationSessionManager @Inject constructor(
                     RerouteOutcome(response.primary, usedOffline, rawNotice)
                 }
             } ?: throw IllegalStateException("Tempo limite ao recalcular a rota.")
-            val newRoute = normalizeRoute(chosen.route)
+            val activeMode = activeRoute?.coDriverMode ?: CoDriverMode.STANDARD
+            val newRoute = normalizeRoute(chosen.route).copy(coDriverMode = activeMode)
             validateRouteForRecalculation(newRoute, origin, dest)
             val newRouteId = "route-" + container.time.nowMillis()
             val analyzed = withTimeoutOrNull(35_000L) {
@@ -2104,7 +2170,10 @@ class NavigationSessionManager @Inject constructor(
                 rerouteToken = null
                 recalculating = false
                 if (container.copilotEngine.isSpeaking) container.speechSynthesizer.stop()
-                container.copilotEngine.onRoute(analysis, newGeneration, sessionId)
+                container.copilotEngine.onRoute(
+                    analysis, newGeneration, sessionId,
+                    mode = newRoute.coDriverMode, gradingSystem = activeGradingSystem,
+                )
                 container.gearAdvisor.reset()
                 arrivalHandled = false
                 lastAlertHazardId = null
@@ -2119,7 +2188,7 @@ class NavigationSessionManager @Inject constructor(
                         snapshot = container.copilotEngine.snapshot.value,
                         offlineRouteUsed = chosen.offlineUsed, routeRanking = null,
                         origin = origin, originName = "Posição atual", destination = dest,
-                        nearbyRoads = nearbyRoadsFrom(request.corridor),
+                        nearbyRoads = nearbyRoadsFrom(request.corridor), coDriverMode = newRoute.coDriverMode,
                     )
                 }
             }
@@ -2239,7 +2308,13 @@ class NavigationSessionManager @Inject constructor(
         container.navigationClockMillis = 0L
         NavigationService.stop(context)
         CarNavigationBridge.update(CarNavigationState(active = false))
-        _ui.value = NavigationUiState(profileName = container.profileEngine.active.value.name, profileType = container.profileEngine.active.value.profileType.name)
+        val persistedMode = runCatching { CoDriverMode.fromKey(container.settingsRepository.current().coDriverMode) }
+            .getOrDefault(CoDriverMode.STANDARD)
+        _ui.value = NavigationUiState(
+            profileName = container.profileEngine.active.value.name,
+            profileType = container.profileEngine.active.value.profileType.name,
+            coDriverMode = persistedMode,
+        )
         ending = false
     }
 
