@@ -156,6 +156,56 @@ class GpsPipelineTest {
     }
 
     @Test
+    fun headingSmoothingCrossesNorthUsingShortestPathWithoutSpinning() {
+        val filter = GpsPositionFilter()
+        var t = 1_000L
+        var north = 0.0
+        var last: FilteredLocation? = null
+        // Drive roughly north while turning through 350° -> 0° -> 10°.
+        val headings = listOf(350.0, 352.0, 356.0, 359.0, 2.0, 6.0, 10.0)
+        for (heading in headings) {
+            north += 10.0
+            t += 1_000L
+            last = filter.onFix(fix(0.0, north = north, timestamp = t, speed = 10.0, bearing = heading))
+        }
+        val heading = last!!.filteredHeadingDegrees!!
+        assertTrue(heading >= 0.0 && heading < 360.0)
+        // Filter must be near 10°, not jumped the long way to ~350°/0°.
+        assertTrue("heading $heading", abs(GeoMath.headingDeltaDegrees(10.0, heading)) < 15.0)
+        // A tiny noisy update must not change orientation.
+        val before = heading
+        t += 1_000L
+        val near = filter.onFix(fix(0.0, north = north + 10.0, timestamp = t, speed = 10.0, bearing = 10.4))
+        assertTrue(
+            "noisy update moved heading too much",
+            abs(GeoMath.headingDeltaDegrees(before, near.filteredHeadingDegrees!!)) < 3.0,
+        )
+    }
+
+    @Test
+    fun stationaryLowSpeedGpsCourseNeverFlipsHeading() {
+        val filter = GpsPositionFilter()
+        var t = 1_000L
+        filter.onFix(fix(0.0, timestamp = t, speed = 10.0, bearing = 90.0))
+        t += 1_000L
+        var last = filter.onFix(fix(10.0, timestamp = t, speed = 10.0, bearing = 90.0))
+        val stable = last.filteredHeadingDegrees!!
+        // While stopped, alternating invalid GPS bearings (including opposite direction) are ignored.
+        val randomBearings = listOf(270.0, 0.0, 180.0, 90.0, 359.0, 181.0)
+        for (i in randomBearings.indices) {
+            t += 1_000L
+            last = filter.onFix(fix(10.0, timestamp = t, speed = 0.0, bearing = randomBearings[i], accuracy = 7.0))
+            assertTrue(last.speedMps < 1.0)
+            val heading = last.filteredHeadingDegrees
+            assertTrue(heading == null || abs(GeoMath.headingDeltaDegrees(stable, heading)) < 1.0)
+        }
+        // Slowly rolling (below the reliable speed threshold) also must not jump to an opposite course.
+        t += 1_000L
+        last = filter.onFix(fix(10.5, timestamp = t, speed = 0.8, bearing = 271.0, accuracy = 5.0))
+        assertTrue(last.filteredHeadingDegrees == null || abs(GeoMath.headingDeltaDegrees(stable, last.filteredHeadingDegrees!!)) < 30.0)
+    }
+
+    @Test
     fun gpsConfidenceDegradesAndRecoversProgressively() {
         val filter = GpsPositionFilter()
         var t = 1_000L

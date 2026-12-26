@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Route
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -72,6 +73,7 @@ enum class AppSection(val label: String, val icon: ImageVector) {
     PEDESTRIAN("Pedestre", Icons.Outlined.DirectionsWalk),
     HUD("HUD", Icons.Outlined.Fullscreen),
     ROUTE_OVERVIEW("Rota completa", Icons.Outlined.Navigation),
+    FAVOURITES("Favoritos", Icons.Outlined.Star),
     ROUTES("Rotas e GPX", Icons.Outlined.Route),
     GARAGE("Garagem", Icons.Outlined.DirectionsCar),
     DASHBOARD("Painel de condução", Icons.Outlined.Speed),
@@ -235,6 +237,12 @@ fun RoadCopilotRoot(vm: AppViewModel) {
                         onStartNavigation = { vm.startNavigation() },
                     )
                     AppSection.ROUTE_OVERVIEW -> RouteOverviewScreen(vm, modifier, onOpenMap = { section = AppSection.MAP })
+                    AppSection.FAVOURITES -> FavouritesScreen(
+                        vm = vm,
+                        modifier = modifier,
+                        onOpenRouteOverview = { section = AppSection.ROUTE_OVERVIEW },
+                        onOpenMap = { section = AppSection.MAP },
+                    )
                     AppSection.ROUTES -> RoutesScreen(
                         vm = vm, modifier = modifier,
                         onOpenRouteOverview = { section = AppSection.ROUTE_OVERVIEW },

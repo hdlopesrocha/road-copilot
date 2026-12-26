@@ -7,6 +7,7 @@ import com.roadcopilot.routing.ManeuverModifier
 import com.roadcopilot.routing.ManeuverTextGenerator
 import com.roadcopilot.routing.ManeuverType
 import com.roadcopilot.routing.Route
+import com.roadcopilot.routing.RouteMerger
 import com.roadcopilot.routing.RouteRequest
 import com.roadcopilot.routing.RouteStep
 import com.roadcopilot.routing.RoutingProfile
@@ -229,7 +230,7 @@ class CompactNationalRouter(
         if (request.profile != RoutingProfile.CAR && request.profile != RoutingProfile.BICYCLE) {
             error("Apenas os perfis de automóvel e bicicleta são suportados fora de linha.")
         }
-        if (request.waypoints.isNotEmpty()) error("Paragens intermédias não são suportadas no cálculo offline.")
+        if (request.waypoints.isNotEmpty()) return@runCatching routeWithWaypoints(request).getOrThrow()
         if (graph.edgeCount == 0 || graph.nodeCount == 0) error("Não existem dados de estrada descarregados para esta região.")
         val fromSnap = nearestNode(request.origin) ?: error("O ponto de partida está a mais de ${maxSnapDistanceMeters.toInt()} m da rede rodoviária descarregada.")
         val toSnap = nearestNode(request.destination) ?: error("O destino está a mais de ${maxSnapDistanceMeters.toInt()} m da rede rodoviária descarregada.")
@@ -256,6 +257,21 @@ class CompactNationalRouter(
             snappedOrigin = fromSnap.second, snappedDestination = toSnap.second,
             originSnapMeters = GeoMath.haversineMeters(request.origin, fromSnap.second),
             destinationSnapMeters = GeoMath.haversineMeters(request.destination, toSnap.second),
+        )
+    }
+
+    private fun routeWithWaypoints(request: RouteRequest): Result<OfflineRouteResult> = runCatching {
+        val stops = listOf(request.origin) + request.waypoints + request.destination
+        val legs = stops.zipWithNext().map { (from, to) ->
+            route(request.copy(origin = from, destination = to, waypoints = emptyList(), alternatives = false)).getOrThrow()
+        }
+        OfflineRouteResult(
+            route = RouteMerger.merge(legs.map { it.route }),
+            alternatives = emptyList(),
+            snappedOrigin = legs.first().snappedOrigin,
+            snappedDestination = legs.last().snappedDestination,
+            originSnapMeters = legs.first().originSnapMeters,
+            destinationSnapMeters = legs.last().destinationSnapMeters,
         )
     }
 

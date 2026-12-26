@@ -102,6 +102,24 @@ class OfflineRouterTest {
     private fun seg_geo(x: Double, y: Double): GeoPoint = geo(x, y)
 
     @Test
+    fun routesThroughIntermediateWaypointsOffline() {
+        val router = OfflineRouter(OfflineGraphBuilder.build(corridor(), "waypoints"))
+        val request = routeRequest(0.0 to 0.0, 300.0 to 0.0).copy(
+            waypoints = listOf(geo(100.0, -200.0)),
+        )
+        val route = router.route(request).getOrThrow().route
+        // Origin -> waypoint (300 m) + waypoint -> destination (~282.8 m) instead of direct 300 m.
+        assertEquals(582.8, route.distanceMeters, 4.0)
+        assertTrue(route.geometry.any { GeoMath.haversineMeters(it, geo(100.0, -200.0)) < 0.5 })
+        // Intermediate arrival step is dropped; only the final destination has an ARRIVE step.
+        assertEquals(1, route.steps.count { it.maneuverType == ManeuverType.ARRIVE })
+        val arrive = route.steps.last()
+        assertEquals(ManeuverType.ARRIVE, arrive.maneuverType)
+        assertEquals(route.distanceMeters, arrive.endOffsetMeters, 1e-6)
+        assertTrue(route.steps.zipWithNext().all { (a, b) -> a.endOffsetMeters <= b.startOffsetMeters + 1e-6 })
+    }
+
+    @Test
     fun instructionsAreLocalizedInEnglish() {
         val router = OfflineRouter(OfflineGraphBuilder.build(corridor(), "test"))
         val route = router.route(routeRequest(0.0 to 0.0, 100.0 to -200.0, language = "en-GB")).getOrThrow().route
@@ -315,9 +333,9 @@ class OfflineRouterTest {
         val same = router.route(routeRequest(1.0 to 1.0, 3.0 to -2.0))
         assertTrue(same.isFailure)
         assertTrue(same.exceptionOrNull()!!.message!!.contains("coincidem"))
-        // Waypoints / unsupported profiles are rejected with explicit reasons.
-        val withWaypoint = RouteRequest(geo(0.0, 0.0), geo(100.0, -200.0), waypoints = listOf(geo(50.0, 0.0)))
-        assertTrue(router.route(withWaypoint).exceptionOrNull()!!.message!!.contains("Paragens"))
+        // Waypoints are supported offline via sequential legs; unsupported profiles fail explicitly.
+        val withWaypoint = RouteRequest(geo(0.0, 0.0), geo(100.0, -200.0), waypoints = listOf(geo(200.0, 0.0)))
+        assertTrue(router.route(withWaypoint).isSuccess)
         val foot = RouteRequest(geo(0.0, 0.0), geo(100.0, -200.0), profile = RoutingProfile.FOOT)
         assertTrue(router.route(foot).exceptionOrNull()!!.message!!.contains("bicicleta"))
         // Empty graph.

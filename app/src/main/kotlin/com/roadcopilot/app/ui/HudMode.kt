@@ -52,10 +52,12 @@ import com.roadcopilot.app.AppViewModel
 import com.roadcopilot.app.navigation.NearbyRoad
 import com.roadcopilot.geo.GeoMath
 import com.roadcopilot.geo.GeoPoint
+import com.roadcopilot.geo.HeadingMath
 import com.roadcopilot.geo.LocalPoint
 import com.roadcopilot.geo.LocalTangentPlane
 import com.roadcopilot.geo.LocationFix
 import com.roadcopilot.geo.Polyline
+import com.roadcopilot.geo.VehicleHeadingResolver
 import com.roadcopilot.navigation.MatchStatus
 import com.roadcopilot.road.DriveWarningSelector
 import com.roadcopilot.routing.RoutingProfile
@@ -88,6 +90,7 @@ fun HudScreen(
     var liveFix by remember { mutableStateOf<LocationFix?>(null) }
     var previousFix by remember { mutableStateOf<LocationFix?>(null) }
     var liveSpeedKmh by remember { mutableStateOf<Double?>(null) }
+    var lastValidHeading by remember { mutableStateOf<Double?>(null) }
 
     LaunchedEffect(navUi.active, hasLocation) {
         if (navUi.active || !hasLocation) return@LaunchedEffect
@@ -138,12 +141,27 @@ fun HudScreen(
         liveFix?.point ?: lastKnown ?: route?.geometry?.firstOrNull()
     }
     val routeHeading = route?.let { runCatching { Polyline.headingAt(it.geometry, progressMeters) }.getOrNull() }
-    val heading = if (navUi.active) {
-        (navUi.gpsBearingDegrees ?: navUi.vehicleBearingDegrees)?.takeIf { it.isFinite() }?.toFloat()
-            ?: routeHeading?.toFloat() ?: 0f
-    } else {
-        liveFix?.bearingDegrees?.takeIf { it.isFinite() }?.toFloat() ?: 0f
+    val rawGpsHeading = liveFix?.bearingDegrees?.takeIf { it.isFinite() }
+    val liveSpeedMps = liveSpeedKmh?.takeIf { it.isFinite() }?.div(3.6)
+    val liveHeadingReliable = VehicleHeadingResolver.isReliableGpsHeading(rawGpsHeading, liveSpeedMps)
+    LaunchedEffect(liveHeadingReliable, rawGpsHeading) {
+        if (liveHeadingReliable && rawGpsHeading != null) {
+            lastValidHeading = HeadingMath.normalize(rawGpsHeading)
+        }
     }
+    val rawHeading = if (navUi.active) {
+        (navUi.vehicleBearingDegrees ?: navUi.gpsBearingDegrees)?.takeIf { it.isFinite() }
+            ?: routeHeading
+            ?: lastValidHeading
+    } else {
+        VehicleHeadingResolver.resolve(
+            gpsHeadingDegrees = rawGpsHeading,
+            speedMps = liveSpeedMps,
+            routeHeadingDegrees = routeHeading,
+            lastValidHeadingDegrees = lastValidHeading,
+        )
+    }
+    val heading = rememberSmoothedHeading(rawHeading?.toFloat()) ?: 0f
     val guidanceAvailable = !navUi.active || (
         navUi.progress?.status != MatchStatus.OFF_ROUTE &&
             navUi.progress?.gpsLost != true &&
@@ -560,7 +578,10 @@ private fun HudMapCanvas(
             if (markerOffset.x >= -markerSize && markerOffset.y >= -markerSize &&
                 markerOffset.x <= width + markerSize && markerOffset.y <= height + markerSize
             ) {
-                val rotation = headingDegrees - activeCamera.bearingDegrees
+                val rotation = HeadingMath.markerScreenRotationDegrees(
+                    geographicHeadingDegrees = headingDegrees.toDouble(),
+                    mapBearingDegrees = activeCamera.bearingDegrees.toDouble(),
+                ).toFloat()
                 withTransform({ rotate(degrees = rotation, pivot = markerOffset) }) {
                     drawOval(
                         color = Color(0x3300E5FF),

@@ -19,5 +19,7 @@ dependencies {
     api(libs.androidx.room.runtime)
     api(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
+    implementation(project(":core:geo"))
     implementation(libs.kotlinx.coroutines.core)
+    testImplementation(libs.junit)
 }

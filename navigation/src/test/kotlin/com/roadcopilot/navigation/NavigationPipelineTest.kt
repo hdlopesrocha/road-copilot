@@ -143,6 +143,7 @@ class NavigationPipelineTest {
             assertNotNull(snapshot.matchedPosition)
             assertTrue(snapshot.routeMatchConfidence > 0.4)
             assertTrue(snapshot.gpsConfidence > 0.3)
+            assertTrue(snapshot.headingConfidence > 0.3)
             assertEquals(snapshot.distanceAlongRouteMeters + snapshot.remainingRouteDistanceMeters, snapshot.routeDistanceMeters, 1e-6)
             assertTrue(snapshot.upcomingEvents.none { it.distanceAheadMeters < 0.0 })
             t += 1_000L

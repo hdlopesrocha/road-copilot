@@ -65,6 +65,7 @@ import com.roadcopilot.navigation.RouteProgress
 import com.roadcopilot.navigation.RouteSimulator
 import com.roadcopilot.navigation.RouteTracker
 import com.roadcopilot.navigation.SessionRouteAuthority
+import com.roadcopilot.geo.VehicleHeadingResolver
 import com.roadcopilot.network.NominatimPlaceSearch
 import com.roadcopilot.network.OpenTopoDataElevationProvider
 import com.roadcopilot.network.WeatherBundle
@@ -188,6 +189,10 @@ data class NavigationUiState(
     val routeRanking: RouteRanking? = null,
     /** Road polylines from the captured OSM corridor around the active/loaded route for the HUD map. */
     val nearbyRoads: List<NearbyRoad> = emptyList(),
+    /** Intermediate waypoint coordinates (e.g. favourite destinations) in travel order. */
+    val waypoints: List<GeoPoint> = emptyList(),
+    /** Display names matching [waypoints], used by the route creation UI. */
+    val waypointNames: List<String> = emptyList(),
 )
 
 /**
@@ -238,6 +243,10 @@ class NavigationSessionManager @Inject constructor(
     private var lastFix: LocationFix? = null
     private var lastFixTimestamp = 0L
     @Volatile private var lastFixReceivedAtMillis = 0L
+    /** Waypoints attached to the active navigation session for off-route recalculation. */
+    private var activeWaypoints: List<GeoPoint> = emptyList()
+    /** Last reliable geographic vehicle heading, kept when GPS course becomes unavailable/stationary. */
+    private var lastValidVehicleHeading: Double? = null
     private var vehicleMoving = false
     private var movingSinceMillis: Long? = null
     private var stationarySinceMillis: Long? = null
@@ -322,11 +331,11 @@ class NavigationSessionManager @Inject constructor(
 
     private fun routeRequest(
         origin: GeoPoint, destination: GeoPoint, settings: AppSettings, language: String, vehicle: VehicleConfig,
-        profileOverride: RoutingProfile? = null,
+        profileOverride: RoutingProfile? = null, waypoints: List<GeoPoint> = emptyList(),
     ): RouteRequest {
         val options = routeOptions(settings, vehicle, profileOverride)
         return RouteRequest(
-            origin = origin, destination = destination, profile = options.profile,
+            origin = origin, destination = destination, waypoints = waypoints, profile = options.profile,
             avoidTolls = options.avoidTolls, avoidHighways = options.avoidHighways,
             avoidUnpaved = options.avoidUnpaved, rallyMode = options.rallyMode,
             alternatives = true, language = language,
@@ -360,7 +369,7 @@ class NavigationSessionManager @Inject constructor(
                         baseline.geometry,
                         radiusMeters = 200,
                         maxPoints = 80,
-                        endpointPoints = listOf(request.origin, request.destination),
+                        endpointPoints = listOf(request.origin) + request.waypoints + request.destination,
                         endpointRadiusMeters = 500,
                     ).getOrThrow()
                 }.getOrNull()
@@ -412,12 +421,12 @@ class NavigationSessionManager @Inject constructor(
     private suspend fun calculateRoutes(
         origin: GeoPoint, destination: GeoPoint, settings: AppSettings, allowSnapshotCorridor: Boolean = false,
         vehicleOverride: VehicleConfig? = null, corridorOverride: OsmCorridor? = null,
-        profileOverride: RoutingProfile? = null,
+        profileOverride: RoutingProfile? = null, waypoints: List<GeoPoint> = emptyList(),
     ): Triple<RouteResponse, Boolean, String?> {
         val online = settings.onlineServicesEnabled && isNetworkAvailable()
         val language = container.activePolicy.language
         val vehicle = vehicleOverride ?: runCatching { container.activeVehicleConfig() }.getOrDefault(VehicleConfig.defaultPetrolManual())
-        val request = routeRequest(origin, destination, settings, language, vehicle, profileOverride)
+        val request = routeRequest(origin, destination, settings, language, vehicle, profileOverride, waypoints)
         val providerGraphAvailable = runCatching { container.offlineRoutingProvider.hasOfflineGraph() }.getOrDefault(false)
         val corridorFallbackAvailable = allowSnapshotCorridor && (activeCorridor != null || corridorOverride != null)
         val offlineGraphAvailable = providerGraphAvailable || corridorFallbackAvailable
@@ -649,6 +658,7 @@ class NavigationSessionManager @Inject constructor(
         destinationName: String,
         gpxTrailCandidate: Route?,
         savedCorridor: OsmCorridor?,
+        waypoints: List<GeoPoint> = emptyList(),
     ): PreparedRouteStart {
         val settings = container.settingsRepository.current()
         val language = container.activePolicy.language
@@ -676,9 +686,16 @@ class NavigationSessionManager @Inject constructor(
                     destination = destination, destinationName = destinationName,
                 )
             }
+            // Keep waypoints that are still ahead along the planned route when recalculating from GPS.
+            val progressOnRoute = runCatching { Polyline.nearestPoint(route.geometry, gps)?.alongMeters ?: 0.0 }.getOrDefault(0.0)
+            val remainingWaypoints = waypoints.filter { waypoint ->
+                val along = runCatching { Polyline.nearestPoint(route.geometry, waypoint)?.alongMeters }.getOrNull()
+                along == null || along > progressOnRoute + 5.0
+            }
             val (response, offlineUsed, rawNotice) = calculateRoutes(
                 gps, destination, settings, allowSnapshotCorridor = savedCorridor != null,
                 corridorOverride = savedCorridor, profileOverride = route.profile.takeIf { it == RoutingProfile.FOOT },
+                waypoints = remainingWaypoints,
             )
             val notice = listOfNotNull("Rota recalculada a partir da posição atual do GPS.", rawNotice?.takeIf { it.isNotBlank() })
                 .joinToString(" ")
@@ -713,9 +730,10 @@ class NavigationSessionManager @Inject constructor(
                 planning = true, error = null, notice = null, origin = origin, originName = originName,
                 destination = trailEnd, destinationName = destinationName, plannedSavedRouteId = null,
                 plannedRoutes = emptyList(), route = null, analysis = null, routeRanking = null,
-                nearbyRoads = emptyList(),
+                nearbyRoads = emptyList(), waypoints = emptyList(), waypointNames = emptyList(),
             )
         }
+        activeWaypoints = emptyList()
         runCatching {
             val settings = container.settingsRepository.current()
             buildGpxJoinRoute(
@@ -747,6 +765,8 @@ class NavigationSessionManager @Inject constructor(
         originOverride: GeoPoint? = null,
         originNameOverride: String? = null,
         profileOverride: RoutingProfile? = null,
+        waypoints: List<GeoPoint> = emptyList(),
+        waypointNames: List<String> = emptyList(),
     ) {
         if (_ui.value.active) return
         val origin = originOverride ?: currentOrigin() ?: run {
@@ -754,13 +774,17 @@ class NavigationSessionManager @Inject constructor(
             return
         }
         val originName = originNameOverride?.takeIf { it.isNotBlank() } ?: if (originOverride == null) "Posição atual" else "Origem selecionada"
+        val cleanedWaypoints = waypoints.filter { it != origin && it != destination }
+        val cleanedWaypointNames = cleanedWaypoints.indices.map { index ->
+            waypointNames.getOrNull(index)?.takeIf { it.isNotBlank() } ?: "Paragem ${index + 1}"
+        }
         plannedGpxTrail = null
         _ui.update {
             it.copy(
                 planning = true, error = null, notice = null, origin = origin, destination = destination,
                 destinationName = name, originName = originName, plannedSavedRouteId = null,
                 plannedRoutes = emptyList(), route = null, analysis = null, routeRanking = null,
-                nearbyRoads = emptyList(),
+                nearbyRoads = emptyList(), waypoints = cleanedWaypoints, waypointNames = cleanedWaypointNames,
             )
         }
         var rallyModeActive = false
@@ -770,6 +794,7 @@ class NavigationSessionManager @Inject constructor(
             rallyModeActive = routeOptions(settings, vehicle, profileOverride).rallyMode
             val result = calculateRoutes(
                 origin, destination, settings, vehicleOverride = vehicle, profileOverride = profileOverride,
+                waypoints = cleanedWaypoints,
             )
             Triple(result, settings, vehicle)
         }.onSuccess { (triple, settings, vehicle) ->
@@ -790,6 +815,7 @@ class NavigationSessionManager @Inject constructor(
                     analysis = plannedAnalysis,
                     offlineRouteUsed = offlineUsed, offlineMode = !isNetworkAvailable(), notice = notice, error = null, routeRanking = ranking,
                     origin = origin, originName = originName, destination = destination, destinationName = name,
+                    waypoints = cleanedWaypoints, waypointNames = cleanedWaypointNames,
                 )
             }
         }.onFailure { e ->
@@ -811,7 +837,10 @@ class NavigationSessionManager @Inject constructor(
             scope.launch { planGpxRouteFromTrail(trail, origin, ui.originName ?: "Posição atual", name, footOverride) }
         } else {
             scope.launch {
-                planRoute(dest, name, originOverride = origin, originNameOverride = ui.originName, profileOverride = footOverride)
+                planRoute(
+                    dest, name, originOverride = origin, originNameOverride = ui.originName,
+                    profileOverride = footOverride, waypoints = ui.waypoints, waypointNames = ui.waypointNames,
+                )
             }
         }
     }
@@ -820,6 +849,7 @@ class NavigationSessionManager @Inject constructor(
     fun updateRouteEndpoints(
         origin: GeoPoint? = null, originName: String? = null,
         destination: GeoPoint? = null, destinationName: String? = null,
+        waypoints: List<GeoPoint>? = null, waypointNames: List<String>? = null,
     ) {
         val ui = _ui.value
         if (ui.active) {
@@ -834,6 +864,8 @@ class NavigationSessionManager @Inject constructor(
         val newOriginName = originName?.takeIf { it.isNotBlank() } ?: if (origin != null) "Origem selecionada" else (ui.originName ?: "Posição atual")
         val newDest = destination ?: currentDest
         val newDestName = destinationName?.takeIf { it.isNotBlank() } ?: (ui.destinationName ?: "Destino")
+        val newWaypoints = waypoints ?: ui.waypoints
+        val newWaypointNames = waypointNames ?: ui.waypointNames
         val destChanged = GeoMath.haversineMeters(newDest, currentDest) > 1.0
         val trail = plannedGpxTrail ?: if (currentRoute?.providerId == "gpx") currentRoute else null
         val footOverride = currentRoute?.profile?.takeIf { it == RoutingProfile.FOOT }
@@ -841,7 +873,10 @@ class NavigationSessionManager @Inject constructor(
             scope.launch { planGpxRouteFromTrail(trail, newOrigin, newOriginName, newDestName, footOverride) }
         } else {
             scope.launch {
-                planRoute(newDest, newDestName, originOverride = newOrigin, originNameOverride = newOriginName, profileOverride = footOverride)
+                planRoute(
+                    newDest, newDestName, originOverride = newOrigin, originNameOverride = newOriginName,
+                    profileOverride = footOverride, waypoints = newWaypoints, waypointNames = newWaypointNames,
+                )
             }
         }
     }
@@ -927,8 +962,9 @@ class NavigationSessionManager @Inject constructor(
         val dest = ui.destination ?: route.geometry.lastOrNull() ?: return
         val destName = ui.destinationName ?: "Destino"
         val trail = plannedGpxTrail ?: if (route.providerId == "gpx") route else null
+        activeWaypoints = if (trail == null) ui.waypoints else emptyList()
         val prepared = runCatching {
-            val p = prepareStartRoute(route, dest, destName, trail, savedCorridor = null)
+            val p = prepareStartRoute(route, dest, destName, trail, savedCorridor = null, waypoints = activeWaypoints)
             p.copy(route = normalizeRoute(p.route))
         }.getOrElse { e ->
             _ui.update { it.copy(error = e.message ?: "Não foi possível preparar a rota a partir da posição atual.") }
@@ -952,6 +988,7 @@ class NavigationSessionManager @Inject constructor(
     /** Starts navigation from a saved route snapshot; joins the current GPS position or the GPX trail when needed. */
     suspend fun startSavedRoute(entity: RouteEntity) {
         if (_ui.value.active) return
+        activeWaypoints = emptyList()
         val destName = entity.destinationName ?: entity.name ?: "Destino"
         _ui.update { it.copy(analyzing = true, error = null, notice = null, destinationName = destName) }
         val preparedResult = runCatching {
@@ -1055,6 +1092,7 @@ class NavigationSessionManager @Inject constructor(
     /** Loads a saved route/snapshot into the planning state (Rota completa) without starting navigation. */
     suspend fun loadSavedRouteForPlanning(entity: RouteEntity) {
         if (_ui.value.active) return
+        activeWaypoints = emptyList()
         val loaded = runCatching { container.snapshotStore.load(entity) }.getOrNull()
         if (loaded == null) {
             _ui.update { it.copy(error = "O instantâneo offline desta rota não está disponível.") }
@@ -1079,6 +1117,7 @@ class NavigationSessionManager @Inject constructor(
                 nearbyRoads = nearbyRoadsFrom(loaded.request.corridor),
                 offlineRouteUsed = true, offlineMode = !isNetworkAvailable(), routeRanking = null,
                 notice = "Rota carregada do gestor de rotas. Toque em Iniciar navegação para navegar.",
+                waypoints = emptyList(), waypointNames = emptyList(),
             )
         }
     }
@@ -1280,6 +1319,7 @@ class NavigationSessionManager @Inject constructor(
             container.gearAdvisor.reset(); container.setGearResult(null)
             lastAlertHazardId = null; arrivalHandled = false; recalculating = false; lastRecalcAttemptAt = 0L; manualGearOverride = null
             previousObservedGear = null; previousObservedRpm = null; lastFix = null; lastFixTimestamp = 0L; lastFixReceivedAtMillis = 0L
+            lastValidVehicleHeading = runCatching { Polyline.headingAt(route.geometry, initialProgressMeters.coerceIn(0.0, Polyline.lengthMeters(route.geometry))) }.getOrNull()
             lastNewsletterServiceUpdate = 0L
             container.latestNavigationSnapshot = pipeline.currentSnapshot
             container.navigationClockMillis = 0L
@@ -1576,8 +1616,29 @@ class NavigationSessionManager @Inject constructor(
         val copilotSnapshot = container.copilotEngine.snapshot.value
         container.latestNavigationSnapshot = snapshot
         container.currentProgressMeters = snapshot.distanceAlongRouteMeters
-        val vehicleBearing = snapshot.filteredHeadingDegrees ?: snapshot.headingDegrees
-            ?: runCatching { Polyline.headingAt(route.geometry, snapshot.distanceAlongRouteMeters) }.getOrNull()
+        val routeHeading = runCatching { Polyline.headingAt(route.geometry, snapshot.distanceAlongRouteMeters) }.getOrNull()
+        val gpsHeading = snapshot.filteredHeadingDegrees
+        val reliableGpsHeading = VehicleHeadingResolver.isReliableGpsHeading(
+            gpsHeadingDegrees = gpsHeading,
+            speedMps = snapshot.speedMps,
+            headingConfidence = snapshot.headingConfidence,
+            deadReckoned = snapshot.deadReckoned,
+        )
+        val resolvedHeading = VehicleHeadingResolver.resolve(
+            gpsHeadingDegrees = gpsHeading,
+            speedMps = snapshot.speedMps,
+            headingConfidence = snapshot.headingConfidence,
+            routeHeadingDegrees = routeHeading,
+            lastValidHeadingDegrees = lastValidVehicleHeading,
+            deadReckoned = snapshot.deadReckoned,
+        )
+        if (reliableGpsHeading && resolvedHeading != null) {
+            lastValidVehicleHeading = resolvedHeading
+        }
+        val vehicleBearing = resolvedHeading
+            ?: lastValidVehicleHeading
+            ?: routeHeading
+            ?: _ui.value.vehicleBearingDegrees
         val guidanceSuppressed = snapshot.state in setOf(
             NavigationState.OFF_ROUTE, NavigationState.REROUTING, NavigationState.STOPPED,
             NavigationState.IDLE, NavigationState.WAITING_FOR_GPS,
@@ -1602,7 +1663,7 @@ class NavigationSessionManager @Inject constructor(
                 routeGeneration = snapshot.routeGeneration,
                 vehicleBearingDegrees = vehicleBearing,
                 gpsPosition = snapshot.rawPosition ?: it.gpsPosition,
-                gpsBearingDegrees = snapshot.filteredHeadingDegrees ?: snapshot.headingDegrees ?: it.gpsBearingDegrees,
+                gpsBearingDegrees = vehicleBearing ?: it.gpsBearingDegrees,
                 gpsSpeedKmh = if (snapshot.gpsTimestampMillis > 0L) snapshot.speedMps * 3.6 else it.gpsSpeedKmh,
             )
         }
@@ -1982,6 +2043,12 @@ class NavigationSessionManager @Inject constructor(
             trail = activeGpxTrail
             val fallbackCorridor = activeCorridor
             val trailRoute = trail
+            val remainingWaypoints = if (trailRoute == null) {
+                activeWaypoints.filter { waypoint ->
+                    val along = runCatching { Polyline.nearestPoint(activeRoute?.geometry.orEmpty(), waypoint)?.alongMeters }.getOrNull()
+                    along == null || along > previous.progressMeters + 5.0
+                }
+            } else emptyList()
             val chosen = withTimeoutOrNull(25_000L) {
                 if (trailRoute != null) {
                     val joined = buildGpxJoinRoute(
@@ -1993,6 +2060,7 @@ class NavigationSessionManager @Inject constructor(
                     val (response, usedOffline, rawNotice) = calculateRoutes(
                         origin, dest, settings, allowSnapshotCorridor = true, corridorOverride = fallbackCorridor,
                         profileOverride = activeRoute?.profile?.takeIf { it == RoutingProfile.FOOT },
+                        waypoints = remainingWaypoints,
                     )
                     RerouteOutcome(response.primary, usedOffline, rawNotice)
                 }
@@ -2021,6 +2089,8 @@ class NavigationSessionManager @Inject constructor(
                     activeCorridorGraph = null
                 }
                 activeRoute = newRoute; activeAnalysis = analysis; activeRouteId = newRouteId
+                activeWaypoints = remainingWaypoints
+                lastValidVehicleHeading = runCatching { Polyline.headingAt(newRoute.geometry, 0.0) }.getOrNull()
                 val latest = currentPipeline.currentSnapshot
                 val currentPoint = latest?.filteredPosition ?: latest?.rawPosition ?: origin
                 val initialProgress = GpxJoinPlanner.onRoute(newRoute.geometry, currentPoint, 120.0)?.alongMeters ?: 0.0
@@ -2160,6 +2230,8 @@ class NavigationSessionManager @Inject constructor(
         activeRoute = null; activeAnalysis = null; activeRouteId = null
         activeCorridor = null; activeCorridorGraph = null
         activeGpxTrail = null; plannedGpxTrail = null
+        activeWaypoints = emptyList()
+        lastValidVehicleHeading = null
         destinationName = null; destinationPoint = null
         lastFix = null; lastFixTimestamp = 0L
         container.latestNavigationSnapshot = null

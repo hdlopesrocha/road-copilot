@@ -128,7 +128,7 @@ class GpsPositionFilter(private val config: GpsFilterConfig = GpsFilterConfig())
         val rawReported = fix.speedMps?.takeIf { it.isFinite() && it >= 0.0 && it <= config.maxSpeedMps }
         val reportedSpeed = rawReported
         val reportedInvalid = fix.speedMps != null && rawReported == null
-        val rawBearing = fix.bearingDegrees?.takeIf { it.isFinite() }?.let { ((it % 360.0) + 360.0) % 360.0 }
+        val rawBearing = fix.bearingDegrees?.takeIf { it.isFinite() }?.let { GeoMath.normalizeBearing(it) }
 
         val prevFiltered = filteredPoint
         val rawDisplacement = if (previousRaw != null) GeoMath.haversineMeters(previousRaw, point) else 0.0
@@ -269,15 +269,20 @@ class GpsPositionFilter(private val config: GpsFilterConfig = GpsFilterConfig())
         val previousHeading = filteredHeading
         filteredHeading = when {
             targetHeading == null -> previousHeading
-            previousHeading == null -> targetHeading
+            previousHeading == null -> GeoMath.normalizeBearing(targetHeading)
             else -> {
                 val delta = GeoMath.headingDeltaDegrees(previousHeading, targetHeading)
-                val hAlpha = when {
-                    newSpeed < 2.0 -> 0.20
-                    abs(delta) > 45.0 -> 0.75
-                    else -> 0.45 + 0.25 * (1.0 - (accuracy - 2.0) / 60.0).coerceIn(0.0, 1.0)
+                // Small GPS course jitter must not make the marker twitch; large genuine turns
+                // still converge quickly because the shortest angular delta is used.
+                if (abs(delta) < 1.0) previousHeading
+                else {
+                    val hAlpha = when {
+                        newSpeed < 2.0 -> 0.20
+                        abs(delta) > 45.0 -> 0.75
+                        else -> 0.35 + 0.25 * (1.0 - (accuracy - 2.0) / 60.0).coerceIn(0.0, 1.0)
+                    }
+                    GeoMath.normalizeBearing(previousHeading + delta * hAlpha)
                 }
-                GeoMath.normalizeBearing(previousHeading + delta * hAlpha)
             }
         }
         headingConfidence = when {

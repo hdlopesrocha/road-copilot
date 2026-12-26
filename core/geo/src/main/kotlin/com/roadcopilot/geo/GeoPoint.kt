@@ -139,18 +139,43 @@ object GeoMath {
         return normalizeBearing(toDegrees(atan2(y, x)))
     }
 
+    /** Normalizes a bearing in degrees clockwise from north to the [0, 360) range. */
     fun normalizeBearing(degrees: Double): Double {
+        if (!degrees.isFinite()) return 0.0
         val r = degrees % 360.0
-        return if (r < 0) r + 360.0 else r
+        val normalized = if (r < 0.0) r + 360.0 else r
+        return if (normalized >= 360.0 || normalized == 0.0) 0.0 else normalized
     }
 
     /** Signed shortest rotation in degrees from [fromDeg] to [toDeg]; positive = clockwise (right turn). */
     fun headingDeltaDegrees(fromDeg: Double, toDeg: Double): Double {
-        var d = (toDeg - fromDeg) % 360.0
+        if (!fromDeg.isFinite() || !toDeg.isFinite()) return 0.0
+        val from = normalizeBearing(fromDeg)
+        val to = normalizeBearing(toDeg)
+        var d = to - from
         if (d > 180.0) d -= 360.0
         if (d <= -180.0) d += 360.0
         return d
     }
+
+    /** Interpolates between two bearings along the shortest angular path (never across 359°/0°). */
+    fun interpolateBearingDegrees(fromDeg: Double, toDeg: Double, fraction: Double): Double {
+        val f = fraction.coerceIn(0.0, 1.0)
+        return normalizeBearing(fromDeg + headingDeltaDegrees(fromDeg, toDeg) * f)
+    }
+
+    /**
+     * Converts a geographic heading (clockwise from north) and map camera bearing into the
+     * clockwise screen-space rotation of a marker whose default artwork points up (north).
+     * Map rotation is subtracted exactly once.
+     */
+    fun screenRotationDegrees(
+        geographicHeadingDegrees: Double,
+        mapBearingDegrees: Double,
+        artworkOffsetDegrees: Double = 0.0,
+    ): Double = normalizeBearing(
+        normalizeBearing(geographicHeadingDegrees) - normalizeBearing(mapBearingDegrees) + artworkOffsetDegrees,
+    )
 
     /** Applies a shortest-rotation delta to an unwrapped heading so small changes never wrap. */
     fun unwrapHeading(previousUnwrappedDeg: Double, newHeadingDeg: Double): Double =

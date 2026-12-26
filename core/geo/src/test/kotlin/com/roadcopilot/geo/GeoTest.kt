@@ -31,6 +31,91 @@ class GeoTest {
     }
 
     @Test
+    fun bearingNormalizationAndShortestInterpolationAcrossNorth() {
+        assertEquals(0.0, GeoMath.normalizeBearing(0.0), 1e-12)
+        assertEquals(0.0, GeoMath.normalizeBearing(360.0), 1e-12)
+        assertEquals(0.0, GeoMath.normalizeBearing(-360.0), 1e-12)
+        assertEquals(270.0, GeoMath.normalizeBearing(-90.0), 1e-12)
+        assertEquals(10.0, GeoMath.normalizeBearing(370.0), 1e-12)
+        assertEquals(350.0, GeoMath.normalizeBearing(-370.0), 1e-12)
+
+        // Crossing 359° -> 0° must take the tiny clockwise path (+2°), never the 358° long way.
+        assertEquals(2.0, GeoMath.headingDeltaDegrees(359.0, 1.0), 1e-9)
+        assertEquals(-2.0, GeoMath.headingDeltaDegrees(1.0, 359.0), 1e-9)
+        assertEquals(180.0, GeoMath.headingDeltaDegrees(0.0, 180.0), 1e-9)
+        assertEquals(180.0, GeoMath.headingDeltaDegrees(180.0, 0.0), 1e-9)
+        assertEquals(0.0, GeoMath.interpolateBearingDegrees(359.0, 1.0, 0.5), 1e-9)
+        assertEquals(355.0, GeoMath.interpolateBearingDegrees(350.0, 10.0, 0.25), 1e-9)
+        assertEquals(5.0, GeoMath.interpolateBearingDegrees(350.0, 10.0, 0.75), 1e-9)
+        assertEquals(5.0, GeoMath.interpolateBearingDegrees(10.0, 350.0, 0.25), 1e-9)
+        assertEquals(355.0, GeoMath.interpolateBearingDegrees(10.0, 350.0, 0.75), 1e-9)
+
+        // Unwrapping keeps a continuous target across north so animations never spin backwards.
+        assertEquals(361.0, GeoMath.unwrapHeading(359.0, 1.0), 1e-9)
+        assertEquals(359.0, GeoMath.unwrapHeading(361.0, 359.0), 1e-9)
+    }
+
+    @Test
+    fun screenMarkerRotationSubtractsMapBearingOnceAndAppliesArtworkOffset() {
+        assertEquals(0.0, HeadingMath.markerScreenRotationDegrees(0.0, 0.0), 1e-9)
+        assertEquals(90.0, HeadingMath.markerScreenRotationDegrees(90.0, 0.0), 1e-9)
+        assertEquals(0.0, HeadingMath.markerScreenRotationDegrees(90.0, 90.0), 1e-9)
+        // North-up camera: heading 359° is just 1° left of up.
+        assertEquals(359.0, HeadingMath.markerScreenRotationDegrees(359.0, 0.0), 1e-9)
+        // Heading-up camera at 359°: car points straight up (0° on screen).
+        assertEquals(0.0, HeadingMath.markerScreenRotationDegrees(359.0, 359.0), 1e-9)
+        // Camera rotated 270° while moving east (90°) => east is 180° down on screen.
+        assertEquals(180.0, HeadingMath.markerScreenRotationDegrees(90.0, 270.0), 1e-9)
+        assertEquals(10.0, HeadingMath.markerScreenRotationDegrees(90.0, 80.0, 0.0), 1e-9)
+        assertEquals(20.0, HeadingMath.markerScreenRotationDegrees(90.0, 80.0, 10.0), 1e-9)
+
+        // Vehicle artwork front is +Y (screen-up at rotation 0), so no hidden offset is needed.
+        assertEquals(0.0, HeadingMath.VEHICLE_MARKER_ARTWORK_OFFSET_DEGREES, 1e-9)
+    }
+
+    @Test
+    fun vehicleHeadingResolverTrustsOnlyReliableMovementCourse() {
+        // Moving with a clear GPS course wins even when it differs from the route direction.
+        assertEquals(
+            270.0,
+            VehicleHeadingResolver.resolve(
+                gpsHeadingDegrees = 270.0, speedMps = 10.0, headingConfidence = 0.9,
+                routeHeadingDegrees = 90.0, lastValidHeadingDegrees = 90.0,
+            )!!,
+            1e-9,
+        )
+        // Stationary: noisy GPS course ignored, last valid heading kept.
+        assertEquals(
+            90.0,
+            VehicleHeadingResolver.resolve(
+                gpsHeadingDegrees = 0.0, speedMps = 0.0, headingConfidence = 0.25,
+                routeHeadingDegrees = 270.0, lastValidHeadingDegrees = 90.0,
+            )!!,
+            1e-9,
+        )
+        // No last valid heading: next route segment direction is the fallback.
+        assertEquals(
+            270.0,
+            VehicleHeadingResolver.resolve(
+                gpsHeadingDegrees = 0.0, speedMps = 0.4, headingConfidence = 0.2,
+                routeHeadingDegrees = 270.0, lastValidHeadingDegrees = null,
+            )!!,
+            1e-9,
+        )
+        // Low confidence course ignored while moving.
+        assertTrue(!VehicleHeadingResolver.isReliableGpsHeading(45.0, 10.0, 0.1))
+        // Missing GPS course falls back to route direction.
+        assertEquals(
+            180.0,
+            VehicleHeadingResolver.resolve(
+                gpsHeadingDegrees = null, speedMps = 10.0,
+                routeHeadingDegrees = 180.0, lastValidHeadingDegrees = null,
+            )!!,
+            1e-9,
+        )
+    }
+
+    @Test
     fun localTangentPlaneRoundTrip() {
         val plane = LocalTangentPlane(lisbon)
         val p = GeoPoint(38.7300, -9.1300)

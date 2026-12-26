@@ -12,7 +12,6 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -38,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -54,7 +54,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.IntState
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,7 +65,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -81,13 +79,18 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.roadcopilot.app.AppViewModel
 import com.roadcopilot.app.navigation.NavigationUiState
+import com.roadcopilot.database.FavouriteDestinationEntity
+import com.roadcopilot.database.FavouriteDestinationMatcher
 import com.roadcopilot.design.SectionCard
 import com.roadcopilot.design.StatusBadge
 import com.roadcopilot.design.curveCategoryLabel
 import com.roadcopilot.geo.BoundingBox
 import com.roadcopilot.geo.GeoPoint
+import com.roadcopilot.geo.HeadingMath
 import com.roadcopilot.geo.LocationFix
 import com.roadcopilot.geo.Polyline
+import com.roadcopilot.geo.VehicleHeadingResolver
+import com.roadcopilot.network.Place
 import com.roadcopilot.offlinemaps.NationalPackManifest
 import com.roadcopilot.routing.RoutePlanOptions
 import com.roadcopilot.routing.RoutePlanPolicy
@@ -206,12 +209,14 @@ private fun installOverlayLayers(style: Style) {
         style.addLayer(
             SymbolLayer("rc-vehicle-symbol", SRC_VEHICLE).withProperties(
                 PropertyFactory.iconImage("rc-vehicle-car"),
-                PropertyFactory.iconRotationAlignment("viewport"),
-                PropertyFactory.iconPitchAlignment("viewport"),
+                // Geographic heading property relative to map north; MapLibre applies map rotation once.
+                PropertyFactory.iconRotationAlignment("map"),
+                PropertyFactory.iconPitchAlignment("map"),
+                PropertyFactory.iconRotate(Expression.get("bearing")),
                 PropertyFactory.iconSize(0.85f),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true),
-                PropertyFactory.iconKeepUpright(true),
+                PropertyFactory.iconKeepUpright(false),
                 PropertyFactory.iconAnchor("center"),
                 PropertyFactory.visibility("none"),
             ),
@@ -413,6 +418,7 @@ private fun NavigationMapHost(
     val navUi by vm.navUi.collectAsStateWithLifecycle()
     val searchResults by vm.searchResults.collectAsStateWithLifecycle()
     val searching by vm.searching.collectAsStateWithLifecycle()
+    val favourites by vm.favourites.collectAsStateWithLifecycle()
     val speedState by vm.speedState.collectAsStateWithLifecycle()
     val samples by vm.samples.collectAsStateWithLifecycle()
     val simulation by vm.simulationActive.collectAsStateWithLifecycle()
@@ -429,6 +435,9 @@ private fun NavigationMapHost(
     var driveFix by remember { mutableStateOf<LocationFix?>(null) }
     var liveSpeedKmh by remember { mutableStateOf<Double?>(null) }
     var previousDriveFix by remember { mutableStateOf<LocationFix?>(null) }
+    var lastPreviewHeading by remember { mutableStateOf<Double?>(null) }
+    var detailPlace by remember { mutableStateOf<Place?>(null) }
+    var selectedMapPoint by remember { mutableStateOf<GeoPoint?>(null) }
 
     val lastKnownPoint = remember(offlineRegions) {
         runCatching { vm.container.locationProvider.lastKnownFix()?.point }.getOrNull()
@@ -474,6 +483,50 @@ private fun NavigationMapHost(
             }.getOrNull()
             ?: 0f
     }
+    val previewPointForHeading = driveFix?.point ?: lastKnownPoint
+    val previewRouteHeading = remember(selectedRouteForMap, previewPointForHeading) {
+        val route = selectedRouteForMap
+        if (route == null || route.geometry.size < 2) null
+        else {
+            val along = previewPointForHeading?.let { point ->
+                runCatching { Polyline.nearestPoint(route.geometry, point)?.alongMeters }.getOrNull()
+            }
+            runCatching { Polyline.headingAt(route.geometry, along ?: 0.0) }.getOrNull()
+        }
+    }
+    val previewSpeedMps = liveSpeedKmh?.takeIf { it.isFinite() }?.div(3.6)
+    val previewGpsHeading = driveFix?.bearingDegrees?.takeIf { it.isFinite() }
+    val previewGpsReliable = VehicleHeadingResolver.isReliableGpsHeading(previewGpsHeading, previewSpeedMps)
+    LaunchedEffect(previewGpsReliable, previewGpsHeading) {
+        if (previewGpsReliable && previewGpsHeading != null) {
+            lastPreviewHeading = HeadingMath.normalize(previewGpsHeading)
+        }
+    }
+    val previewHeading = VehicleHeadingResolver.resolve(
+        gpsHeadingDegrees = previewGpsHeading,
+        speedMps = previewSpeedMps,
+        routeHeadingDegrees = previewRouteHeading,
+        lastValidHeadingDegrees = lastPreviewHeading,
+    )
+    val activeDisplayHeading = navUi.vehicleBearingDegrees?.takeIf { it.isFinite() }
+        ?: navUi.gpsBearingDegrees?.takeIf { it.isFinite() }
+        ?: movementBearing.toDouble()
+    val rawDisplayHeading = (if (navUi.active) activeDisplayHeading else previewHeading ?: previewRouteHeading ?: movementBearing.toDouble()).toFloat()
+    val smoothedDisplayHeading = rememberSmoothedHeading(rawDisplayHeading) ?: 0f
+    val activeRoutePoint = if (navUi.active && selectedRouteForMap != null && selectedRouteForMap.geometry.size >= 2) {
+        runCatching { Polyline.pointAt(selectedRouteForMap.geometry, navUi.progress?.progressMeters ?: 0.0) }.getOrNull()
+            ?: selectedRouteForMap.geometry.firstOrNull()
+    } else null
+    val previewVehiclePoint = driveFix?.point ?: lastKnownPoint
+    val activeVehiclePoint = navUi.gpsPosition ?: activeRoutePoint ?: previewVehiclePoint
+    val markerPoint = when {
+        navUi.active -> activeVehiclePoint
+        displayMode == MapDisplayMode.DRIVE || displayMode == MapDisplayMode.PEDESTRIAN -> previewVehiclePoint
+        else -> previewVehiclePoint
+    }
+    val markerKind = if (displayMode == MapDisplayMode.PEDESTRIAN || selectedRouteForMap?.profile == RoutingProfile.FOOT) {
+        "pedestrian"
+    } else vehicleIconKind(activeVehicleType)
     LaunchedEffect(navUi.active, navUi.planning, navUi.plannedRoutes.isEmpty(), navUi.route == null) {
         searchExpanded = when {
             navUi.active -> false
@@ -482,9 +535,9 @@ private fun NavigationMapHost(
         }
     }
 
-    // In "Conduzir"/"Pedestre" mode without active navigation, follow the live GPS position.
+    // Without active navigation, follow the live GPS position for map/preview and live drive modes.
     LaunchedEffect(displayMode, navUi.active, settings.developerMode, settings.simulationEnabled) {
-        if ((displayMode != MapDisplayMode.DRIVE && displayMode != MapDisplayMode.PEDESTRIAN) || navUi.active) return@LaunchedEffect
+        if (navUi.active) return@LaunchedEffect
         if (settings.developerMode && settings.simulationEnabled) return@LaunchedEffect
         fun speedFromFix(fix: LocationFix, previous: LocationFix?): Double? {
             val reported = fix.speedMps?.takeIf { it.isFinite() && it >= 0.0 }?.times(3.6)?.takeIf { it <= 300.0 }
@@ -669,15 +722,10 @@ private fun NavigationMapHost(
                     map.addOnMapLongClickListener { latLng ->
                         if (!vm.navUi.value.active) {
                             when (displayMode) {
-                                MapDisplayMode.PEDESTRIAN -> {
-                                    vm.planPedestrianRouteToPoint(GeoPoint(latLng.latitude, latLng.longitude), "Ponto no mapa")
-                                    searchExpanded = false
-                                }
-                                MapDisplayMode.MAP -> {
-                                    vm.planRouteToCurrentMapCenter(GeoPoint(latLng.latitude, latLng.longitude), "Ponto no mapa")
+                                MapDisplayMode.PEDESTRIAN, MapDisplayMode.MAP -> {
+                                    selectedMapPoint = GeoPoint(latLng.latitude, latLng.longitude)
                                     searchExpanded = false
                                     vm.clearSearch()
-                                    onOpenRouteOverview()
                                 }
                                 else -> {}
                             }
@@ -787,13 +835,13 @@ private fun NavigationMapHost(
                 if (vehicleFeature != null) FeatureCollection.fromFeatures(arrayOf(vehicleFeature))
                 else FeatureCollection.fromFeatures(emptyArray<Feature>()),
             )
-            val isLiveFollowMode = displayMode == MapDisplayMode.DRIVE || displayMode == MapDisplayMode.PEDESTRIAN
-            // Drive/Pedestrian render the centered vehicle/pedestrian marker in Compose HUD.
+            // The directional vehicle marker is rendered consistently by VehicleMarkerOverlay in
+            // Compose for map, route preview and drive modes.
             style.getLayerAs<SymbolLayer>("rc-vehicle-symbol")?.setProperties(
                 PropertyFactory.visibility("none"),
             )
             style.getLayerAs<CircleLayer>("rc-vehicle-dot")?.setProperties(
-                PropertyFactory.visibility(if (isLiveFollowMode) "none" else "visible"),
+                PropertyFactory.visibility("none"),
             )
         }.onFailure { Log.e("RoadCopilot", "Falha ao atualizar sobreposições do mapa", it) }
     }
@@ -820,7 +868,7 @@ private fun NavigationMapHost(
     LaunchedEffect(
         mapRef, styleLoaded, displayMode, liveMapMode, navUi.active, navUi.selectedRouteIndex, selectedRouteForMap,
         navUi.progress?.progressMeters, navUi.vehicleBearingDegrees, navUi.gpsPosition, navUi.gpsBearingDegrees,
-        cameraPreferences, compassHeading, driveFix, lastKnownPoint,
+        cameraPreferences, compassHeading, driveFix, lastKnownPoint, smoothedDisplayHeading,
     ) {
         val driveMode = displayMode == MapDisplayMode.DRIVE
         val pedestrianMode = displayMode == MapDisplayMode.PEDESTRIAN
@@ -828,27 +876,13 @@ private fun NavigationMapHost(
         if (!navUi.active && !driveMode && !pedestrianMode) return@LaunchedEffect
         if (driveMode && liveMapMode == LiveMapMode.FREE) return@LaunchedEffect
         val map = mapRef ?: return@LaunchedEffect
-        val route = selectedRouteForMap
-        val routePoint = if (navUi.active && route != null && route.geometry.size >= 2) {
-            runCatching { Polyline.pointAt(route.geometry, navUi.progress?.progressMeters ?: 0.0) }.getOrNull()
-                ?: route.geometry.firstOrNull()
-        } else null
-        val target = if (navUi.active) navUi.gpsPosition ?: routePoint ?: driveFix?.point ?: lastKnownPoint
-        else if (driveMode || pedestrianMode) driveFix?.point ?: lastKnownPoint
-        else null
+        val target = if (navUi.active) activeVehiclePoint else if (driveMode || pedestrianMode) previewVehiclePoint else null
         target ?: return@LaunchedEffect
-        val liveVehicleHeading = if (navUi.active) {
-            navUi.gpsBearingDegrees?.takeIf { it.isFinite() }?.toFloat()
-                ?: navUi.vehicleBearingDegrees?.takeIf { it.isFinite() }?.toFloat()
-                ?: movementBearing
-        } else {
-            driveFix?.bearingDegrees?.takeIf { it.isFinite() }?.toFloat() ?: 0f
-        }
         val bearing = when {
-            driveMode -> if (liveMapMode == LiveMapMode.GPS_NORTH_UP) 0f else liveVehicleHeading
-            pedestrianMode -> liveVehicleHeading
-            cameraPreferences.compassOrientation -> compassHeading ?: movementBearing
-            cameraPreferences.followMovement -> movementBearing
+            driveMode -> if (liveMapMode == LiveMapMode.GPS_NORTH_UP) 0f else smoothedDisplayHeading
+            pedestrianMode -> smoothedDisplayHeading
+            cameraPreferences.compassOrientation -> compassHeading ?: smoothedDisplayHeading
+            cameraPreferences.followMovement -> smoothedDisplayHeading
             else -> 0f
         }
         val tilt = when {
@@ -868,7 +902,7 @@ private fun NavigationMapHost(
                 .target(LatLng(target.latitude, target.longitude))
                 .zoom(zoom)
                 .tilt(tilt.toDouble())
-                .bearing(bearing.toDouble())
+                .bearing(HeadingMath.normalize(smoothedDisplayHeading.toDouble()))
                 .build()
             map.moveCamera(CameraUpdateFactory.newCameraPosition(position))
         }
@@ -885,30 +919,14 @@ private fun NavigationMapHost(
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
 
     if (displayMode == MapDisplayMode.DRIVE) {
-        val driveRoute = selectedRouteForMap
-        val activeRoutePoint = if (navUi.active && driveRoute != null && driveRoute.geometry.size >= 2) {
-            runCatching { Polyline.pointAt(driveRoute.geometry, navUi.progress?.progressMeters ?: 0.0) }.getOrNull()
-                ?: driveRoute.geometry.firstOrNull()
-        } else null
-        val driveVehiclePoint = if (navUi.active) {
-            navUi.gpsPosition ?: activeRoutePoint ?: driveFix?.point ?: lastKnownPoint
-        } else {
-            driveFix?.point ?: lastKnownPoint ?: driveRoute?.geometry?.firstOrNull()
-        }
-        val driveVehicleHeading = when {
-            navUi.active -> navUi.gpsBearingDegrees?.takeIf { it.isFinite() }?.toFloat()
-                ?: navUi.vehicleBearingDegrees?.takeIf { it.isFinite() }?.toFloat()
-                ?: movementBearing
-            driveFix != null -> driveFix?.bearingDegrees?.takeIf { it.isFinite() }?.toFloat() ?: movementBearing
-            else -> movementBearing
-        }
+        val driveVehiclePoint = markerPoint ?: selectedRouteForMap?.geometry?.firstOrNull()
         Box(modifier = modifier.fillMaxSize()) {
             MapCanvas(mapView, mapFailed, Modifier.fillMaxSize())
-            DriveVehicleOverlay(
+            VehicleMarkerOverlay(
                 map = mapRef,
                 point = driveVehiclePoint,
-                headingDegrees = driveVehicleHeading,
-                vehicleKind = vehicleIconKind(activeVehicleType),
+                headingDegrees = smoothedDisplayHeading,
+                vehicleKind = markerKind,
                 mapMoveTick = mapMoveTick,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -935,6 +953,32 @@ private fun NavigationMapHost(
     if (displayMode == MapDisplayMode.PEDESTRIAN) {
         Box(modifier = modifier.fillMaxSize()) {
             MapCanvas(mapView, mapFailed, Modifier.fillMaxSize())
+            VehicleMarkerOverlay(
+                map = mapRef,
+                point = markerPoint,
+                headingDegrees = smoothedDisplayHeading,
+                vehicleKind = markerKind,
+                mapMoveTick = mapMoveTick,
+                modifier = Modifier.fillMaxSize(),
+            )
+            selectedMapPoint?.let { point ->
+                MapSelectionCard(
+                    vm = vm,
+                    favourites = favourites,
+                    point = point,
+                    planLabel = "Planear rota a pé",
+                    onPlan = {
+                        vm.planPedestrianRouteToPoint(point, "Ponto no mapa")
+                        selectedMapPoint = null
+                        searchExpanded = false
+                    },
+                    onDismiss = { selectedMapPoint = null },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(start = 12.dp, end = 12.dp, bottom = 96.dp),
+                )
+            }
             PedestrianHud(
                 navUi = navUi,
                 hasLocation = hasLocation,
@@ -1000,23 +1044,18 @@ private fun NavigationMapHost(
                     ) {
                         Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                             searchResults.forEach { place ->
-                                TextButton(
-                                    onClick = {
+                                SearchResultRow(
+                                    vm = vm,
+                                    place = place,
+                                    favourites = favourites,
+                                    onPlanRoute = {
                                         query = ""
                                         searchExpanded = false
                                         vm.clearSearch()
                                         vm.planPedestrianRoute(place)
                                     },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Text(
-                                        place.displayName.take(110),
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
+                                    onOpenDetails = { detailPlace = place },
+                                )
                             }
                         }
                     }
@@ -1051,6 +1090,22 @@ private fun NavigationMapHost(
                     }
                 }
             }
+            detailPlace?.let { place ->
+                PlaceDetailsDialog(
+                    vm = vm,
+                    place = place,
+                    favourites = favourites,
+                    onPlanRoute = {
+                        query = ""
+                        searchExpanded = false
+                        vm.clearSearch()
+                        vm.planPedestrianRoute(place)
+                        detailPlace = null
+                    },
+                    onDismiss = { detailPlace = null },
+                    planLabel = "Rota a pé",
+                )
+            }
             MapAttribution(attribution, Modifier.align(Alignment.BottomStart).padding(6.dp))
         }
         return
@@ -1060,6 +1115,15 @@ private fun NavigationMapHost(
         Column(modifier = modifier.fillMaxSize()) {
             Box(modifier = Modifier.weight(0.38f).fillMaxWidth()) {
                 MapCanvas(mapView, mapFailed, Modifier.fillMaxSize())
+                VehicleMarkerOverlay(
+                    map = mapRef,
+                    point = markerPoint,
+                    headingDegrees = smoothedDisplayHeading,
+                    vehicleKind = markerKind,
+                    mapMoveTick = mapMoveTick,
+                    modifier = Modifier.fillMaxSize(),
+                    markerSize = 92.dp,
+                )
                 MapAttribution(attribution, Modifier.align(Alignment.BottomStart).padding(8.dp))
             }
             Column(
@@ -1085,6 +1149,33 @@ private fun NavigationMapHost(
     // ------------------------------------------------------------------ clean map surface + customizable HUD
     Box(modifier = modifier.fillMaxSize()) {
         MapCanvas(mapView, mapFailed, Modifier.fillMaxSize())
+        VehicleMarkerOverlay(
+            map = mapRef,
+            point = markerPoint,
+            headingDegrees = smoothedDisplayHeading,
+            vehicleKind = markerKind,
+            mapMoveTick = mapMoveTick,
+            modifier = Modifier.fillMaxSize(),
+        )
+        selectedMapPoint?.let { point ->
+            MapSelectionCard(
+                vm = vm,
+                favourites = favourites,
+                point = point,
+                planLabel = "Planear rota",
+                onPlan = {
+                    vm.planRouteToCurrentMapCenter(point, "Ponto no mapa")
+                    selectedMapPoint = null
+                    vm.clearSearch()
+                    onOpenRouteOverview()
+                },
+                onDismiss = { selectedMapPoint = null },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 96.dp),
+            )
+        }
 
         val noRouteYet = navUi.plannedRoutes.isEmpty() && navUi.route == null && !navUi.planning
         val showSearchOverlay = MapOverlayElements.SEARCH in overlayKeys && !navUi.active
@@ -1157,24 +1248,19 @@ private fun NavigationMapHost(
                 ) {
                     Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                         searchResults.forEach { place ->
-                            TextButton(
-                                onClick = {
+                            SearchResultRow(
+                                vm = vm,
+                                place = place,
+                                favourites = favourites,
+                                onPlanRoute = {
                                     query = ""
                                     searchExpanded = false
                                     vm.clearSearch()
                                     vm.planRoute(place)
                                     onOpenRouteOverview()
                                 },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text(
-                                    place.displayName.take(110),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
+                                onOpenDetails = { detailPlace = place },
+                            )
                         }
                     }
                 }
@@ -1434,39 +1520,65 @@ private fun NavigationMapHost(
                     }
                 }
             }
+            detailPlace?.let { place ->
+                PlaceDetailsDialog(
+                    vm = vm,
+                    place = place,
+                    favourites = favourites,
+                    onPlanRoute = {
+                        query = ""
+                        searchExpanded = false
+                        vm.clearSearch()
+                        vm.planRoute(place)
+                        onOpenRouteOverview()
+                        detailPlace = null
+                    },
+                    onDismiss = { detailPlace = null },
+                )
+            }
             MapAttribution(attribution)
         }
     }
 }
 
 @Composable
-private fun DriveVehicleOverlay(
-    map: MapLibreMap?,
-    point: GeoPoint?,
-    headingDegrees: Float,
-    vehicleKind: String,
-    mapMoveTick: IntState,
+private fun MapSelectionCard(
+    vm: AppViewModel,
+    favourites: List<FavouriteDestinationEntity>,
+    point: GeoPoint,
+    planLabel: String,
+    onPlan: () -> Unit,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Canvas(modifier) {
-        if (mapMoveTick.intValue < 0) return@Canvas
-        val markerPx = 124.dp.toPx()
-        val projected = if (map != null && point != null) {
-            runCatching {
-                val screen = map.projection.toScreenLocation(LatLng(point.latitude, point.longitude))
-                Offset(screen.x, screen.y)
-            }.getOrNull()
-        } else null
-        val center = projected ?: Offset(size.width / 2f, size.height / 2f)
-        if (center.x < -markerPx || center.y < -markerPx ||
-            center.x > size.width + markerPx || center.y > size.height + markerPx
-        ) return@Canvas
-        val mapBearing = if (map != null) {
-            runCatching { map.cameraPosition.bearing.toFloat() }.getOrDefault(0f)
-        } else 0f
-        val rotation = if (projected != null) headingDegrees - mapBearing else 0f
-        withTransform({ rotate(degrees = rotation, pivot = center) }) {
-            drawVehicle3D(vehicleKind, center, markerPx)
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        shadowElevation = 4.dp,
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Ponto selecionado no mapa", style = MaterialTheme.typography.titleMedium)
+            Text(
+                FavouriteDestinationMatcher.formatCoordinates(point.latitude, point.longitude),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Button(onClick = onPlan) { Text(planLabel) }
+                FavouriteButton(
+                    vm = vm,
+                    favourites = favourites,
+                    point = point,
+                    placeName = "Ponto no mapa",
+                    address = FavouriteDestinationMatcher.formatCoordinates(point.latitude, point.longitude),
+                )
+                OutlinedButton(onClick = onDismiss) { Text("Fechar") }
+            }
         }
     }
 }
@@ -1538,6 +1650,7 @@ private fun RouteOverviewContent(
     val route = navUi.route ?: navUi.plannedRoutes.getOrNull(navUi.selectedRouteIndex)
     val vehicles by vm.vehicles.collectAsStateWithLifecycle()
     val allVehicleProfiles by vm.allVehicleProfiles.collectAsStateWithLifecycle()
+    val favourites by vm.favourites.collectAsStateWithLifecycle()
     val originResults by vm.plannerOriginResults.collectAsStateWithLifecycle()
     val destinationResults by vm.plannerDestinationResults.collectAsStateWithLifecycle()
     val activeVehicleEntity = vehicles.firstOrNull { it.id == settings.activeVehicleId } ?: vehicles.firstOrNull()
@@ -1559,10 +1672,19 @@ private fun RouteOverviewContent(
     var destinationQuery by rememberSaveable { mutableStateOf("") }
     var selectedOrigin by remember { mutableStateOf<Pair<String, GeoPoint>?>(null) }
     var selectedDestination by remember { mutableStateOf<Pair<String, GeoPoint>?>(null) }
+    var selectedWaypoints by remember { mutableStateOf<List<Pair<String, GeoPoint>>>(emptyList()) }
+    var plannerDetailPlace by remember { mutableStateOf<Place?>(null) }
     var editOriginQuery by rememberSaveable { mutableStateOf("") }
     var editDestinationQuery by rememberSaveable { mutableStateOf("") }
     var editOrigin by remember { mutableStateOf<Pair<String, GeoPoint>?>(null) }
     var editDestination by remember { mutableStateOf<Pair<String, GeoPoint>?>(null) }
+    var editWaypoints by remember(navUi.route, navUi.waypoints) {
+        mutableStateOf(
+            navUi.waypoints.mapIndexed { index, point ->
+                (navUi.waypointNames.getOrNull(index) ?: "Paragem ${index + 1}") to point
+            },
+        )
+    }
     var cargoDraft by rememberSaveable { mutableStateOf(if (settings.vehicleCargoKg > 0.0) formatNumber(settings.vehicleCargoKg, 0) else "") }
 
     SectionCard(title = "Veículo e tipo de rota") {
@@ -1645,19 +1767,38 @@ private fun RouteOverviewContent(
 
     if (route == null) {
         if (!navUi.planning) {
-            SectionCard(title = "Planear rota (origem / destino)") {
-                Text("Indique a origem (por predefinição a posição atual) e o destino, escolha o veículo e o tipo de rota acima e calcule. Também pode pesquisar diretamente no mapa.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SectionCard(title = "Planear rota (origem / destino / paragens)") {
+                Text("Indique a origem (por predefinição a posição atual), o destino e eventuais paragens intermédias. Pode escolher destinos favoritos guardados localmente ou pesquisar novos locais e combiná-los. Também pode selecionar pontos diretamente no mapa.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("Origem: ${selectedOrigin?.first ?: "Posição atual"}", style = MaterialTheme.typography.bodyLarge)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedTextField(originQuery, { originQuery = it }, label = { Text("Pesquisar origem") }, modifier = Modifier.weight(1f), singleLine = true)
                     TextButton(onClick = { if (originQuery.isNotBlank()) vm.searchPlannerOrigin(originQuery) }) { Text("Procurar") }
                 }
                 originResults.take(4).forEach { place ->
-                    TextButton(onClick = {
-                        selectedOrigin = place.displayName.substringBefore(',').ifBlank { place.displayName } to place.point
-                        originQuery = place.displayName.take(60)
-                        vm.clearPlannerSearch()
-                    }) { Text(place.displayName.take(100)) }
+                    val placeName = place.displayName.substringBefore(',').trim().ifBlank { place.displayName.trim() }
+                    val placeAddress = place.displayName.substringAfter(',', "").trim()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = {
+                                selectedOrigin = placeName to place.point
+                                originQuery = place.displayName.take(60)
+                                vm.clearPlannerSearch()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(place.displayName.take(100)) }
+                        IconButton(onClick = { plannerDetailPlace = place }) {
+                            Icon(Icons.Outlined.Info, contentDescription = "Detalhes do local")
+                        }
+                        FavouriteButton(vm, favourites, place.point, placeName, placeAddress)
+                    }
+                }
+                FavouriteQuickPick(favourites, "Usar favorito como origem") { fav ->
+                    selectedOrigin = fav.name to GeoPoint(fav.latitude, fav.longitude)
+                    originQuery = fav.name
+                    vm.clearPlannerSearch()
+                }
+                if (selectedOrigin != null) {
+                    OutlinedButton(onClick = { selectedOrigin = null; originQuery = "" }) { Text("Usar posição atual (GPS) como origem") }
                 }
                 Text("Destino: ${selectedDestination?.first ?: "—"}", style = MaterialTheme.typography.bodyLarge)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1665,28 +1806,83 @@ private fun RouteOverviewContent(
                     TextButton(onClick = { if (destinationQuery.isNotBlank()) vm.searchPlannerDestination(destinationQuery) }) { Text("Procurar") }
                 }
                 destinationResults.take(4).forEach { place ->
-                    TextButton(onClick = {
-                        selectedDestination = place.displayName.substringBefore(',').ifBlank { place.displayName } to place.point
-                        destinationQuery = place.displayName.take(60)
-                        vm.clearPlannerSearch()
-                    }) { Text(place.displayName.take(100)) }
+                    val placeName = place.displayName.substringBefore(',').trim().ifBlank { place.displayName.trim() }
+                    val placeAddress = place.displayName.substringAfter(',', "").trim()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = {
+                                selectedDestination = placeName to place.point
+                                destinationQuery = place.displayName.take(60)
+                                vm.clearPlannerSearch()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) { Text(place.displayName.take(100)) }
+                        TextButton(onClick = {
+                            val item = placeName to place.point
+                            if (selectedWaypoints.none { it.second == item.second }) selectedWaypoints = selectedWaypoints + item
+                        }) { Text("+ Paragem") }
+                        IconButton(onClick = { plannerDetailPlace = place }) {
+                            Icon(Icons.Outlined.Info, contentDescription = "Detalhes do local")
+                        }
+                        FavouriteButton(vm, favourites, place.point, placeName, placeAddress)
+                    }
+                }
+                FavouriteQuickPick(favourites, "Usar favorito como destino") { fav ->
+                    selectedDestination = fav.name to GeoPoint(fav.latitude, fav.longitude)
+                    destinationQuery = fav.name
+                    vm.clearPlannerSearch()
+                }
+                Text("Paragens intermédias (${selectedWaypoints.size})", style = MaterialTheme.typography.titleMedium)
+                if (selectedWaypoints.isEmpty()) {
+                    Text("Sem paragens intermédias. Pode adicionar favoritos ou resultados de pesquisa como paragens.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                selectedWaypoints.forEachIndexed { index, stop ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("${index + 1}. ${stop.first}", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                        OutlinedButton(onClick = { selectedWaypoints = selectedWaypoints.toMutableList().also { it.removeAt(index) } }) { Text("Remover") }
+                    }
+                }
+                FavouriteQuickPick(favourites, "Adicionar favorito como paragem intermédia") { fav ->
+                    val point = GeoPoint(fav.latitude, fav.longitude)
+                    if (selectedWaypoints.none { it.second == point }) {
+                        selectedWaypoints = selectedWaypoints + (fav.name to point)
+                    }
                 }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
                             val dest = selectedDestination ?: return@Button
                             val origin = selectedOrigin
+                            val waypoints = selectedWaypoints.map { it.second }
+                            val waypointNames = selectedWaypoints.map { it.first }
                             vm.clearPlannerSearch()
                             if (origin != null) {
-                                vm.planRouteFromTo(origin.second, origin.first, dest.second, dest.first)
+                                vm.planRouteFromTo(origin.second, origin.first, dest.second, dest.first, waypoints, waypointNames)
                             } else {
-                                vm.planRouteToCurrentMapCenter(dest.second, dest.first)
+                                vm.planRouteFromToWithCurrentOrigin(dest.second, dest.first, waypointNames, waypoints)
                             }
                         },
                         enabled = selectedDestination != null,
                     ) { Text("Calcular rota") }
                     OutlinedButton(onClick = onOpenMap) { Text("Abrir mapa") }
                     OutlinedButton(onClick = { vm.planRouteToCurrentMapCenter(GeoPoint(38.7223, -9.1393), "Lisboa (centro)") }) { Text("Exemplo: Lisboa") }
+                }
+                plannerDetailPlace?.let { place ->
+                    val placeName = place.displayName.substringBefore(',').trim().ifBlank { place.displayName.trim() }
+                    val placeAddress = place.displayName.substringAfter(',', "").trim()
+                    PlaceDetailsDialog(
+                        vm = vm,
+                        place = place,
+                        favourites = favourites,
+                        onPlanRoute = {
+                            selectedDestination = placeName to place.point
+                            destinationQuery = place.displayName.take(60)
+                            plannerDetailPlace = null
+                            vm.clearPlannerSearch()
+                        },
+                        onDismiss = { plannerDetailPlace = null },
+                        planLabel = "Usar como destino",
+                    )
                 }
             }
         }
@@ -1711,6 +1907,26 @@ private fun RouteOverviewContent(
             StatusBadge("${route.steps.size} manobras", MaterialTheme.colorScheme.primary)
         }
         InfoRow("Origem", navUi.originName ?: "Posição atual")
+        navUi.destination?.let { destination ->
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    "Destino: ${navUi.destinationName ?: "Destino"}",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                FavouriteButton(
+                    vm = vm,
+                    favourites = favourites,
+                    point = destination,
+                    placeName = navUi.destinationName ?: "Destino",
+                    address = FavouriteDestinationMatcher.formatCoordinates(destination.latitude, destination.longitude),
+                )
+            }
+        }
+        if (navUi.waypointNames.isNotEmpty()) {
+            InfoRow("Paragens intermédias", navUi.waypointNames.joinToString(" → "))
+        }
         InfoRow("Distância total", formatDistance(route.distanceMeters))
         InfoRow("Duração estimada", formatDuration(route.durationSeconds))
         if (navUi.active) {
@@ -1729,7 +1945,8 @@ private fun RouteOverviewContent(
     }
 
     if (!navUi.active) {
-        SectionCard(title = "Alterar origem e destino") {
+        SectionCard(title = "Alterar origem, destino e paragens") {
+            val waypointsChanged = editWaypoints.map { it.second } != navUi.waypoints
             Text(
                 "Origem atual: ${navUi.originName ?: "Posição atual"} · Destino atual: ${navUi.destinationName ?: "—"}",
                 style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.primary,
@@ -1741,7 +1958,7 @@ private fun RouteOverviewContent(
                 )
             } else {
                 Text(
-                    "Pode alterar o ponto inicial, o ponto final ou ambos; a rota é recalculada com as opções atuais do veículo.",
+                    "Pode alterar o ponto inicial, o ponto final ou paragens intermédias; a rota é recalculada com as opções atuais do veículo. Pode usar favoritos guardados localmente.",
                     style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -1754,12 +1971,24 @@ private fun RouteOverviewContent(
                 TextButton(onClick = { if (editOriginQuery.isNotBlank()) vm.searchPlannerOrigin(editOriginQuery) }) { Text("Procurar") }
             }
             originResults.take(4).forEach { place ->
-                TextButton(onClick = {
-                    val label = place.displayName.substringBefore(',').ifBlank { place.displayName }
-                    editOrigin = label to place.point
-                    editOriginQuery = place.displayName.take(60)
-                    vm.clearPlannerSearch()
-                }) { Text(place.displayName.take(100)) }
+                val placeName = place.displayName.substringBefore(',').trim().ifBlank { place.displayName.trim() }
+                val placeAddress = place.displayName.substringAfter(',', "").trim()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = {
+                            editOrigin = placeName to place.point
+                            editOriginQuery = place.displayName.take(60)
+                            vm.clearPlannerSearch()
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(place.displayName.take(100)) }
+                    FavouriteButton(vm, favourites, place.point, placeName, placeAddress)
+                }
+            }
+            FavouriteQuickPick(favourites, "Usar favorito como nova origem") { fav ->
+                editOrigin = fav.name to GeoPoint(fav.latitude, fav.longitude)
+                editOriginQuery = fav.name
+                vm.clearPlannerSearch()
             }
             if (editOrigin != null) {
                 OutlinedButton(onClick = { editOrigin = null; editOriginQuery = "" }) { Text("Cancelar nova origem") }
@@ -1781,36 +2010,66 @@ private fun RouteOverviewContent(
                 TextButton(onClick = { if (editDestinationQuery.isNotBlank()) vm.searchPlannerDestination(editDestinationQuery) }) { Text("Procurar") }
             }
             destinationResults.take(4).forEach { place ->
-                TextButton(onClick = {
-                    val label = place.displayName.substringBefore(',').ifBlank { place.displayName }
-                    editDestination = label to place.point
-                    editDestinationQuery = place.displayName.take(60)
-                    vm.clearPlannerSearch()
-                }) { Text(place.displayName.take(100)) }
+                val placeName = place.displayName.substringBefore(',').trim().ifBlank { place.displayName.trim() }
+                val placeAddress = place.displayName.substringAfter(',', "").trim()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = {
+                            editDestination = placeName to place.point
+                            editDestinationQuery = place.displayName.take(60)
+                            vm.clearPlannerSearch()
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) { Text(place.displayName.take(100)) }
+                    TextButton(onClick = {
+                        val item = placeName to place.point
+                        if (editWaypoints.none { it.second == item.second }) editWaypoints = editWaypoints + item
+                    }) { Text("+ Paragem") }
+                    FavouriteButton(vm, favourites, place.point, placeName, placeAddress)
+                }
+            }
+            FavouriteQuickPick(favourites, "Usar favorito como novo destino") { fav ->
+                editDestination = fav.name to GeoPoint(fav.latitude, fav.longitude)
+                editDestinationQuery = fav.name
+                vm.clearPlannerSearch()
             }
             if (editDestination != null) {
                 OutlinedButton(onClick = { editDestination = null; editDestinationQuery = "" }) { Text("Cancelar novo destino") }
+            }
+            Text("Paragens intermédias (${editWaypoints.size})", style = MaterialTheme.typography.bodyMedium)
+            editWaypoints.forEachIndexed { index, stop ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${index + 1}. ${stop.first}", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                    OutlinedButton(onClick = { editWaypoints = editWaypoints.toMutableList().also { it.removeAt(index) } }) { Text("Remover") }
+                }
+            }
+            FavouriteQuickPick(favourites, "Adicionar favorito como paragem intermédia") { fav ->
+                val point = GeoPoint(fav.latitude, fav.longitude)
+                if (editWaypoints.none { it.second == point }) editWaypoints = editWaypoints + (fav.name to point)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = {
                         val newOrigin = editOrigin
                         val newDestination = editDestination
-                        if (newOrigin != null || newDestination != null) {
+                        if (newOrigin != null || newDestination != null || waypointsChanged) {
                             vm.updateRouteEndpoints(
                                 origin = newOrigin?.second, originName = newOrigin?.first,
                                 destination = newDestination?.second, destinationName = newDestination?.first,
+                                waypoints = editWaypoints.map { it.second },
+                                waypointNames = editWaypoints.map { it.first },
                             )
                             editOrigin = null; editDestination = null
                             editOriginQuery = ""; editDestinationQuery = ""
                             vm.clearPlannerSearch()
                         }
                     },
-                    enabled = (editOrigin != null || editDestination != null) && !navUi.planning,
+                    enabled = (editOrigin != null || editDestination != null || waypointsChanged) && !navUi.planning,
                 ) { Text(if (navUi.planning) "A recalcular…" else "Aplicar e recalcular") }
                 OutlinedButton(onClick = {
                     editOrigin = null; editDestination = null
                     editOriginQuery = ""; editDestinationQuery = ""
+                    editWaypoints = emptyList()
                     vm.clearPlannerSearch()
                 }) { Text("Limpar seleção") }
             }

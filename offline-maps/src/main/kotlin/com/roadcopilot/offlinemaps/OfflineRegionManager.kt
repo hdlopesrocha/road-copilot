@@ -414,11 +414,11 @@ class OfflineRoutingProvider(
             if (nationals.isNotEmpty()) {
                 fun score(region: OfflineRegionEntity): Int {
                     val box = BoundingBox(region.south, region.west, region.north, region.east)
-                    val hasOrigin = box.contains(request.origin)
-                    val hasDestination = box.contains(request.destination)
+                    val allStops = listOf(request.origin) + request.waypoints + request.destination
+                    val outside = allStops.count { !box.contains(it) }
                     return when {
-                        hasOrigin && hasDestination -> 0
-                        hasOrigin || hasDestination -> 1
+                        outside == 0 -> 0
+                        outside < allStops.size -> 1
                         else -> 2
                     }
                 }

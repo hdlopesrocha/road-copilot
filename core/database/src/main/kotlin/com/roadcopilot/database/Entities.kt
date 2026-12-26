@@ -553,6 +553,24 @@ data class TripReplayFrameEntity(
     val z: Double,
 )
 
+@Entity(
+    tableName = "favourite_destinations",
+    indices = [Index("name"), Index("latitude", "longitude")],
+)
+data class FavouriteDestinationEntity(
+    @PrimaryKey val id: String,
+    /** User-editable label shown in lists and used for route labels. */
+    val name: String,
+    /** Original place name from search/map/route selection, preserved for display and filtering. */
+    val placeName: String,
+    /** Original address/description from search/map/route selection, preserved for display. */
+    val address: String,
+    val latitude: Double,
+    val longitude: Double,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
 @Entity(tableName = "predictive_risks", indices = [Index("vehicleId", "detectedAtMillis")])
 data class PredictiveRiskEntity(
     @PrimaryKey val id: String,

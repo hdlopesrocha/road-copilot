@@ -491,6 +491,33 @@ interface IntelligenceDao {
     suspend fun deleteRisksNotIn(vehicleId: String, keepIds: List<String>)
 }
 
+@Dao
+interface FavouriteDestinationDao {
+    @Query("SELECT * FROM favourite_destinations ORDER BY name COLLATE NOCASE ASC, createdAt ASC")
+    fun observeAll(): Flow<List<FavouriteDestinationEntity>>
+
+    @Query("SELECT * FROM favourite_destinations ORDER BY name COLLATE NOCASE ASC, createdAt ASC")
+    suspend fun getAll(): List<FavouriteDestinationEntity>
+
+    @Query("SELECT * FROM favourite_destinations WHERE id = :id")
+    suspend fun getById(id: String): FavouriteDestinationEntity?
+
+    @Query(
+        "SELECT * FROM favourite_destinations WHERE latitude BETWEEN :minLat AND :maxLat " +
+            "AND longitude BETWEEN :minLon AND :maxLon",
+    )
+    suspend fun getInBoundingBox(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double): List<FavouriteDestinationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(favourite: FavouriteDestinationEntity)
+
+    @Query("UPDATE favourite_destinations SET name = :name, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun rename(id: String, name: String, updatedAt: Long): Int
+
+    @Query("DELETE FROM favourite_destinations WHERE id = :id")
+    suspend fun delete(id: String): Int
+}
+
 @Database(
     entities = [
         VehicleEntity::class, VehicleProfileEntity::class, ObdAdapterEntity::class, TelemetrySampleEntity::class,
@@ -501,9 +528,9 @@ interface IntelligenceDao {
         VoiceAnnouncementEntity::class, VehicleHealthAlertEntity::class, MaintenanceNoteEntity::class, ObdConnectionEventEntity::class,
         DriverLearningEntity::class, TripLearningContributionEntity::class, VehicleCalibrationEntity::class, WeatherCacheEntity::class,
         RoadMemoryFeatureEntity::class, RoadMemorySegmentEntity::class, TripReplayEntity::class, TripReplayFrameEntity::class,
-        PredictiveRiskEntity::class,
+        PredictiveRiskEntity::class, FavouriteDestinationEntity::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 abstract class RoadCopilotDatabase : RoomDatabase() {
@@ -521,6 +548,7 @@ abstract class RoadCopilotDatabase : RoomDatabase() {
     abstract fun voiceDao(): VoiceDao
     abstract fun healthDao(): HealthDao
     abstract fun intelligenceDao(): IntelligenceDao
+    abstract fun favouriteDestinationDao(): FavouriteDestinationDao
 
     companion object {
         const val DATABASE_NAME = "road_copilot.db"
@@ -611,7 +639,27 @@ abstract class RoadCopilotDatabase : RoomDatabase() {
             }
         }
 
-        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        /**
+         * Schema 6 adds locally persisted favourite destinations (custom name, original place
+         * name/address and coordinates) so routes can reuse them offline.
+         */
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `favourite_destinations` (" +
+                        "`id` TEXT NOT NULL, `name` TEXT NOT NULL, `placeName` TEXT NOT NULL, " +
+                        "`address` TEXT NOT NULL, `latitude` REAL NOT NULL, `longitude` REAL NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_favourite_destinations_name` ON `favourite_destinations` (`name`)")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_favourite_destinations_latitude_longitude` " +
+                        "ON `favourite_destinations` (`latitude`, `longitude`)",
+                )
+            }
+        }
+
+        val MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
 
         fun create(context: android.content.Context): RoadCopilotDatabase =
             androidx.room.Room.databaseBuilder(context.applicationContext, RoadCopilotDatabase::class.java, DATABASE_NAME)

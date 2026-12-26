@@ -101,6 +101,7 @@ data class NavigationSnapshot(
     val headingDegrees: Double?,
     val filteredHeadingDegrees: Double?,
     val matchedPosition: GeoPoint?,
+    val headingConfidence: Double = 0.0,
     val matchedSegmentIndex: Int?,
     val distanceAlongRouteMeters: Double,
     val remainingRouteDistanceMeters: Double,
@@ -620,6 +621,8 @@ class NavigationPipeline(
         val filteredPosition = filtered?.filteredPoint ?: lastSnapshot?.filteredPosition
         val headingRaw = filtered?.rawHeadingDegrees ?: acceptedFix?.bearingDegrees
         val headingFiltered = filtered?.filteredHeadingDegrees ?: lastSnapshot?.filteredHeadingDegrees
+        val headingConfidence = filtered?.takeIf { it.accepted }?.headingConfidence
+            ?: lastSnapshot?.headingConfidence ?: 0.0
         val stateNow = stateMachine.state
         val suppressGuidance = arrived || stateNow in setOf(
             NavigationState.IDLE, NavigationState.INITIALIZING, NavigationState.WAITING_FOR_GPS,
@@ -659,6 +662,7 @@ class NavigationPipeline(
             headingDegrees = headingRaw,
             filteredHeadingDegrees = headingFiltered,
             matchedPosition = matchedPoint,
+            headingConfidence = headingConfidence,
             matchedSegmentIndex = matchedSegment,
             distanceAlongRouteMeters = progressMeters,
             remainingRouteDistanceMeters = remaining,

@@ -16,6 +16,7 @@ import com.roadcopilot.copilot.SpeechRequestValidator
 import com.roadcopilot.copilot.SpeechValidationContext
 import com.roadcopilot.copilot.TtsPlaybackResult
 import com.roadcopilot.copilot.isRouteGuidanceSpeech
+import com.roadcopilot.database.FavouriteDestinationRepository
 import com.roadcopilot.database.ObdConnectionEventEntity
 import com.roadcopilot.database.RoadCopilotDatabase
 import com.roadcopilot.database.TelemetrySampleEntity
@@ -133,6 +134,7 @@ class AppContainer @Inject constructor(
     val offlineCorridorRepository = OfflineCorridorRepository(context, db)
     val cachedRouteAnalyzer = CachedRouteAnalyzer()
     val snapshotStore = RouteSnapshotStore(context)
+    val favouritesRepository = FavouriteDestinationRepository(db.favouriteDestinationDao(), { time.nowMillis() })
 
     val profileEngine = DrivingProfileEngine(BuiltInProfiles.normal())
     private val _customProfiles = MutableStateFlow<List<DrivingProfile>>(emptyList())

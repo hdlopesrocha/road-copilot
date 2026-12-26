@@ -12,6 +12,7 @@ import com.roadcopilot.app.intelligence.IntelligenceLiveState
 import com.roadcopilot.app.ui.formatDistance
 import com.roadcopilot.database.DiagnosticCodeEntity
 import com.roadcopilot.database.DriverLearningEntity
+import com.roadcopilot.database.FavouriteDestinationEntity
 import com.roadcopilot.database.RoadMemoryFeatureEntity
 import com.roadcopilot.database.RoadMemorySegmentEntity
 import com.roadcopilot.database.TripReplayEntity
@@ -96,6 +97,8 @@ class AppViewModel @Inject constructor(
     val activeVehicleId: StateFlow<String> = settings.map { it.activeVehicleId }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, "default")
     val trips: StateFlow<List<TripEntity>> = db.tripDao().observeTrips().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val savedRoutes: StateFlow<List<RouteEntity>> = db.routeDao().observeRoutes().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val favourites: StateFlow<List<FavouriteDestinationEntity>> = container.favouritesRepository.observeAll()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val offlineRegions = container.offlineRegionManager.observeRegions().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val autoRegionStatus: StateFlow<String?> = container.autoRegionDownloader.status
     val voiceLog: StateFlow<List<VoiceAnnouncementEntity>> = db.voiceDao().observeRecent(60).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -223,8 +226,81 @@ class AppViewModel @Inject constructor(
     fun planRouteFromTo(
         origin: com.roadcopilot.geo.GeoPoint, originName: String,
         destination: com.roadcopilot.geo.GeoPoint, destinationName: String,
+        waypoints: List<com.roadcopilot.geo.GeoPoint> = emptyList(),
+        waypointNames: List<String> = emptyList(),
     ) {
-        viewModelScope.launch { nav.planRoute(destination, destinationName, originOverride = origin, originNameOverride = originName) }
+        viewModelScope.launch {
+            nav.planRoute(
+                destination, destinationName, originOverride = origin, originNameOverride = originName,
+                waypoints = waypoints, waypointNames = waypointNames,
+            )
+        }
+    }
+
+    fun planRouteFromToWithCurrentOrigin(
+        destination: com.roadcopilot.geo.GeoPoint, destinationName: String,
+        waypointNames: List<String> = emptyList(),
+        waypoints: List<com.roadcopilot.geo.GeoPoint> = emptyList(),
+    ) {
+        viewModelScope.launch {
+            nav.planRoute(destination, destinationName, waypoints = waypoints, waypointNames = waypointNames)
+        }
+    }
+
+    fun planRouteToFavourite(favourite: FavouriteDestinationEntity) {
+        viewModelScope.launch {
+            if (navUi.value.active) {
+                toast("Termine a navegação antes de planear outro destino.")
+                return@launch
+            }
+            nav.planRoute(
+                com.roadcopilot.geo.GeoPoint(favourite.latitude, favourite.longitude),
+                favourite.name,
+            )
+        }
+    }
+
+    fun saveFavourite(
+        customName: String?,
+        placeName: String,
+        address: String,
+        latitude: Double,
+        longitude: Double,
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                container.favouritesRepository.save(customName, placeName, address, latitude, longitude)
+            }.onSuccess { result ->
+                toast(
+                    if (result.created) "Destino guardado nos favoritos: ${result.favourite.name}."
+                    else "Este local já está nos favoritos: ${result.favourite.name}.",
+                )
+            }.onFailure { toast(it.message ?: "Não foi possível guardar o favorito.") }
+        }
+    }
+
+    fun savePlaceAsFavourite(place: Place, customName: String?) {
+        val placeName = place.displayName.substringBefore(",").trim().ifBlank { place.displayName.trim() }
+        val address = place.displayName.substringAfter(",", "").trim()
+        saveFavourite(customName, placeName, address, place.latitude, place.longitude)
+    }
+
+    fun renameFavourite(id: String, newName: String) {
+        viewModelScope.launch {
+            runCatching { container.favouritesRepository.rename(id, newName) }
+                .onSuccess { updated ->
+                    if (updated != null) toast("Favorito renomeado: ${updated.name}.") else toast("Indique um nome válido.")
+                }
+                .onFailure { toast("Não foi possível renomear o favorito.") }
+        }
+    }
+
+    fun removeFavourite(id: String) {
+        viewModelScope.launch {
+            runCatching { container.favouritesRepository.remove(id) }
+                .onSuccess { removed -> if (removed) toast("Destino removido dos favoritos.") }
+                .onFailure { toast("Não foi possível remover o favorito.") }
+        }
     }
 
     fun replanCurrentRoute() = nav.replanCurrentRoute()
@@ -232,8 +308,10 @@ class AppViewModel @Inject constructor(
     fun updateRouteEndpoints(
         origin: com.roadcopilot.geo.GeoPoint? = null, originName: String? = null,
         destination: com.roadcopilot.geo.GeoPoint? = null, destinationName: String? = null,
+        waypoints: List<com.roadcopilot.geo.GeoPoint>? = null,
+        waypointNames: List<String>? = null,
     ) {
-        nav.updateRouteEndpoints(origin, originName, destination, destinationName)
+        nav.updateRouteEndpoints(origin, originName, destination, destinationName, waypoints, waypointNames)
     }
 
     fun setRouteOriginToCurrentGps() = nav.updateRouteOriginToCurrentGps()
